@@ -1,0 +1,17 @@
+{
+  "name": "composure",
+  "version": "0.1.0",
+  "description": "Backs up Docker Compose projects and volumes to NFS, SMB or another computer over SSH, with a web UI",
+  "private": true,
+  "type": "module",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
+    "test:e2e": "test/e2e/run.sh",
+    "dev": "DATA_DIR=data WORKER_IMAGE=composure node --disable-warning=ExperimentalWarning --watch-path=./server --watch-path=./worker --watch-path=./public server/index.js"
+  }
+}

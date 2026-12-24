@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+data
+test
+docs
+*.md
+docker-compose*.yml
+.env
