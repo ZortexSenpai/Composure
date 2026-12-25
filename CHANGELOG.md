@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.0](https://github.com/ZortexSenpai/Composure/compare/v1.1.1...v1.2.0) (2026-12-25)
+
+### Features
+
+* show scheduled and past backups in a calendar ([bd0035c](https://github.com/ZortexSenpai/Composure/commit/bd0035c7b4b14b2f5657d6c01db7ac775001ac31))
+
 ## [1.1.1](https://github.com/ZortexSenpai/Composure/compare/v1.1.0...v1.1.1) (2026-12-25)
 
 ### Bug Fixes
