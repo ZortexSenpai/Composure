@@ -141,9 +141,10 @@ test('a password of its own counts more than the destination, and is never repla
   assert.deepEqual(await backUp(), encrypted('its own'));
   const [backup] = store.backups({ jobId: job.id });
   saveJob(null);
-  assert.deepEqual(await backUp(), encrypted('of the destination'));
+  // Before the next backup: goodBackup() only knows the newest one, unless both are made in the same second.
   await ended(runner.startRestore(backup, { files: ['project.tar.gz.age'], path: null }));
   assert.deepEqual(workerJobs.at(-1).passwords, ['of the destination', 'its own']);
+  assert.deepEqual(await backUp(), encrypted('of the destination'));
   saveDestination(undefined, ['of the destination']);
   assert.deepEqual(await backUp(), ['success', null, 1, undefined, 'project.tar.gz']);
 
