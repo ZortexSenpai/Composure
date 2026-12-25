@@ -1,7 +1,7 @@
 services:
   composure:
-    build: .
-    image: composure:latest
+    # Or a fixed version, see https://github.com/ZortexSenpai/Composure/releases
+    image: ghcr.io/zortexsenpai/composure:latest
     container_name: composure
     restart: unless-stopped
     # Gives a running backup time to start the stopped containers again.

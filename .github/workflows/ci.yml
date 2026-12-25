@@ -1,11 +1,11 @@
-# Unit tests, and end-to-end tests with real NFS, SMB and SSH servers.
+# Unit tests, and end-to-end tests with real NFS, SMB and SSH servers. For every pull request,
+# and as part of release.yml for every push to main.
 
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
 
 permissions:
   contents: read

@@ -20,10 +20,19 @@ It runs as one small container without npm dependencies, and keeps its settings 
 
 ## Quick start
 
+Save [`docker-compose.yml`](docker-compose.yml) in a folder on your Docker host, and run this in it:
+
 ```sh
-git clone https://github.com/ZortexSenpai/Composure.git
-cd Composure
-docker compose up -d --build
+docker compose up -d
+```
+
+Or without Compose:
+
+```sh
+docker run -d --name composure --restart unless-stopped --stop-timeout 120 \
+  -p 8080:8080 -e TZ=Europe/Berlin \
+  -v /var/run/docker.sock:/var/run/docker.sock -v composure-data:/data \
+  ghcr.io/zortexsenpai/composure:latest
 ```
 
 Open http://localhost:8080, choose a password, add a destination, and set up a backup for each project.
@@ -32,6 +41,18 @@ Composure needs only the Docker socket and a volume for its data. You do not hav
 
 > [!IMPORTANT]
 > Access to the Docker socket means full control over the host, so whoever can log in to Composure has that too. Set the password right after the first start (or with `ADMIN_PASSWORD`), and do not expose the port to the internet without HTTPS and further protection.
+
+### Versions and updates
+
+Images are published for `linux/amd64` and `linux/arm64` with every [release](https://github.com/ZortexSenpai/Composure/releases). Use `latest`, a major version (`1`), a minor version (`1.4`) or an exact version (`1.4.2`). To update:
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+Settings and existing backups are kept. A backup that is running is cancelled, and its containers start again. Let a running restore finish first.
+
+To build the image yourself instead, run `docker build -t composure .` in a clone of this repository, and use `composure` as the image.
 
 ## Sources
 
@@ -153,3 +174,23 @@ npm run dev             # http://localhost:8080, restarts on changes
 | `server/` | Web server, scheduler, and `runner.js`, which carries out backups and restores |
 | `worker/` | Runs in the worker containers: mounts, packs, copies |
 | `public/` | Web UI, plain JavaScript without a build step |
+
+### Releases
+
+Releases are automatic. Every push to `main` runs [`release.yml`](.github/workflows/release.yml), which runs all tests and then [semantic-release](https://semantic-release.gitbook.io). semantic-release reads the [Conventional Commits](https://www.conventionalcommits.org) since the last release and picks the next version:
+
+| Commit | Release | Example |
+|---|---|---|
+| `fix: …`, `perf: …` | patch | 1.4.2 → 1.4.3 |
+| `feat: …` | minor | 1.4.2 → 1.5.0 |
+| `feat!: …`, or a `BREAKING CHANGE:` footer on any type | major | 1.4.2 → 2.0.0 |
+| `docs:`, `chore:`, `ci:`, `refactor:`, `test:`, `build:`, `style:` | none | |
+
+If there is something to release, the workflow:
+
+1. updates the version in `package.json`, and adds the notes to `CHANGELOG.md`;
+2. commits this as `chore(release): x.y.z [skip ci]` and tags it `vx.y.z`;
+3. creates a GitHub release with the generated notes;
+4. builds and pushes the Docker image to `ghcr.io` (tags `x.y.z`, `x.y`, `x` and `latest`).
+
+With merge commits or rebasing, the messages of the individual commits count. With squash merging, the title of the pull request does, which [`pr-title.yml`](.github/workflows/pr-title.yml) checks.
