@@ -40,6 +40,8 @@ async function api(method, path, body) {
     method,
     headers: { cookie, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
     body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+  }).catch((err) => {
+    throw new Error(`${method} ${path}: ${err.message} (${err.cause?.code}: ${err.cause?.message})`); // "fetch failed" alone does not help
   });
   if (res.headers.get('set-cookie')) cookie = res.headers.get('set-cookie').split(';')[0];
   const data = await res.json();

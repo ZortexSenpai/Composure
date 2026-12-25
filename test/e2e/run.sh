@@ -41,6 +41,9 @@ run_group() { # group number
   E2E_DIR="$dir" E2E_NAME="$name" E2E_PORTS="$ports" node test/e2e/e2e.js "$1" || status=$?
   if [ $status != 0 ]; then
     docker logs --tail 50 "$name" || true
+    docker inspect -f 'Composure: {{json .State}}' "$name" || true
+    free -m; df -h "$root"
+    sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill' | tail -5 || true
     [ -z "${E2E_KEEP:-}" ] || return $status
   fi
   cleanup "$1"
