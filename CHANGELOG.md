@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0](https://github.com/ZortexSenpai/Composure/compare/v1.3.0...v1.4.0) (2026-12-25)
+
+### Features
+
+* add notifications, encrypted backups and a warning about missing volumes ([e82bf59](https://github.com/ZortexSenpai/Composure/commit/e82bf598ef4e76843a1435bf2f26f7d704f14036))
+
 ## [1.3.0](https://github.com/ZortexSenpai/Composure/compare/v1.2.0...v1.3.0) (2026-12-25)
 
 ### Features
