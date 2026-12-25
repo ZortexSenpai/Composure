@@ -1,0 +1,354 @@
+// The HTTP API with a real server and database, but without Docker.
+
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { startComposure } from '../server/composure.js';
+import { loadConfig } from '../server/config.js';
+
+const dataDir = mkdtempSync(join(tmpdir(), 'composure-app-'));
+const config = { host: '127.0.0.1', port: 0, dataDir, docker: { socketPath: join(dataDir, 'no.sock') }, adminPassword: '', secretKey: '', workerImage: 'x' };
+let composure;
+let base;
+let cookie = '';
+
+async function call(method, path, body, headers = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { cookie, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }), ...headers },
+    body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+  });
+  const set = res.headers.get('set-cookie');
+  return { status: res.status, body: await res.json().catch(() => null), set, headers: res.headers };
+}
+const login = async (password) => {
+  const res = await call('POST', '/api/login', { password });
+  if (res.set) cookie = res.set.split(';')[0];
+  return res;
+};
+
+before(async () => {
+  composure = await startComposure(config);
+  base = `http://127.0.0.1:${composure.server.address().port}`;
+});
+after(async () => {
+  await composure.stop();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('access', () => {
+  test('nothing is available before a password is set', async () => {
+    assert.deepEqual((await call('GET', '/api/session')).body, { setup: true, authenticated: false });
+    assert.equal((await call('GET', '/api/state')).status, 401);
+    assert.equal((await call('POST', '/api/login', { password: '' })).status, 401);
+    assert.equal((await call('POST', '/api/setup', { password: 'short' })).status, 400);
+  });
+
+  test('the password can be set once', async () => {
+    const res = await call('POST', '/api/setup', { password: 'correct horse' });
+    assert.equal(res.status, 200);
+    assert.match(res.set, /HttpOnly; SameSite=Strict/);
+    assert.deepEqual(res.body, { ok: true }, 'the token is only in the cookie');
+    cookie = res.set.split(';')[0];
+    assert.equal((await call('GET', '/api/state')).status, 200);
+    assert.equal((await call('POST', '/api/setup', { password: 'another one' })).status, 409);
+  });
+
+  test('other sites cannot trigger changes', async () => {
+    const res = await call('POST', '/api/jobs', {}, { 'content-type': 'text/plain' });
+    assert.equal(res.status, 415);
+  });
+
+  test('changing the password ends other sessions', async () => {
+    const other = cookie;
+    await login('correct horse');
+    assert.equal((await call('POST', '/api/password', { current: 'wrong', password: 'new password' })).status, 403);
+    const res = await call('POST', '/api/password', { current: 'correct horse', password: 'new password' });
+    const mine = res.set.split(';')[0];
+    cookie = other;
+    assert.equal((await call('GET', '/api/state')).status, 401);
+    cookie = mine;
+    assert.equal((await call('GET', '/api/state')).status, 200);
+  });
+
+  test('logging out ends the session', async () => {
+    const old = cookie;
+    await call('POST', '/api/logout');
+    assert.equal((await call('GET', '/api/state')).status, 401);
+    await login('new password');
+    assert.notEqual(cookie, old);
+  });
+
+  test('guessing is slowed down', async () => {
+    const results = [];
+    for (let i = 0; i < 6; i += 1) results.push((await call('POST', '/api/login', { password: `guess ${i}` })).status);
+    assert.deepEqual(results, [401, 401, 401, 401, 401, 429]);
+    assert.equal((await call('GET', '/api/state')).status, 200, 'existing sessions go on');
+  });
+
+  test('pages have security headers and unknown paths do not leak files', async () => {
+    const page = await fetch(`${base}/`);
+    assert.match(page.headers.get('content-security-policy'), /default-src 'self'.*frame-ancestors 'none'/);
+    for (const path of ['/../server/index.js', '/%2e%2e/package.json', '/server/index.js', '/js/']) assert.equal((await fetch(base + path)).status, 404, path);
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
+  });
+});
+
+describe('destinations', () => {
+  const smb = { type: 'smb', name: 'NAS', host: 'nas.lan', share: 'backups', user: 'me', password: 'top,secret 1' };
+  let id;
+
+  test('credentials are encrypted and never sent back', async () => {
+    const res = await call('POST', '/api/destinations', smb);
+    assert.equal(res.status, 200, res.body.error);
+    id = res.body.id;
+    assert.equal(res.body.hasSecrets, true);
+    const state = await call('GET', '/api/state');
+    assert.ok(!JSON.stringify([res.body, state.body]).includes('top,secret'));
+    composure.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    assert.ok(!readFileSync(join(dataDir, 'composure.db')).includes('top,secret'));
+    assert.equal(composure.store.destinationSecrets(id).password, 'top,secret 1');
+    assert.equal(statSync(join(dataDir, 'secret.key')).mode & 0o777, 0o600);
+  });
+
+  test('an empty password keeps the saved one, but not for another address', async () => {
+    const { body } = await call('PUT', `/api/destinations/${id}`, { ...smb, name: 'NAS 2', password: '' });
+    assert.equal(body.name, 'NAS 2');
+    assert.equal(composure.store.destinationSecrets(id).password, 'top,secret 1');
+    const moved = await call('PUT', `/api/destinations/${id}`, { ...smb, host: 'evil.lan', password: '' });
+    assert.match(moved.body.error, /Enter the password again/);
+  });
+
+  test('an SSH key is generated, and only its public half is shown', async () => {
+    const ssh = { type: 'ssh', name: 'Server', host: 'server.lan', user: 'backup', folder: '~/composure/', auth: 'key' };
+    const { body } = await call('POST', '/api/destinations', ssh);
+    assert.match(body.config.publicKey, /^ssh-ed25519 /);
+    assert.equal(body.config.folder, 'composure');
+    assert.ok(!JSON.stringify(body).includes('PRIVATE'));
+    const { privateKey } = composure.store.destinationSecrets(body.id);
+    const same = await call('PUT', `/api/destinations/${body.id}`, ssh);
+    assert.equal(same.body.config.publicKey, body.config.publicKey);
+    const pasted = await call('PUT', `/api/destinations/${body.id}`, { ...ssh, privateKey: privateKey.replaceAll('\n', '\r\n') });
+    assert.equal(pasted.body.config.publicKey.split(' ')[1], body.config.publicKey.split(' ')[1]);
+    const renewed = await call('PUT', `/api/destinations/${body.id}`, { ...ssh, newKey: 'yes' });
+    assert.notEqual(renewed.body.config.publicKey, body.config.publicKey);
+    assert.match((await call('PUT', `/api/destinations/${body.id}`, { ...ssh, privateKey: 'nonsense' })).body.error, /not a valid private key/);
+  });
+
+  test('the host key is forgotten when the address changes or on request', async () => {
+    const ssh = { type: 'ssh', name: 'Host key', host: 'a.lan', user: 'backup', folder: '/b', auth: 'password', password: 'secret' };
+    const { body } = await call('POST', '/api/destinations', ssh);
+    const saveKey = () => composure.store.saveHostKey(body.id, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhEuMlwrPlw3WTrbKU8g');
+    saveKey();
+    const kept = await call('PUT', `/api/destinations/${body.id}`, ssh);
+    assert.match(kept.body.fingerprint, /^SHA256:/);
+    assert.equal((await call('PUT', `/api/destinations/${body.id}`, { ...ssh, forgetHostKey: 'yes' })).body.fingerprint, null);
+    saveKey();
+    assert.equal((await call('PUT', `/api/destinations/${body.id}`, { ...ssh, host: 'b.lan' })).body.fingerprint, null);
+  });
+
+  test('values that could reach a command line or config file are checked', async () => {
+    const ssh = { type: 'ssh', name: 'Bad', host: 'h', user: 'u', folder: '/b', auth: 'password', password: 'p' };
+    const nfs = { type: 'nfs', name: 'Bad', host: 'h', share: '/x' };
+    const bad = [
+      { ...ssh, host: '-oProxyCommand=id' }, { ...ssh, host: 'a b' }, { ...ssh, host: 'a\nProxyCommand id' },
+      { ...ssh, user: 'a b' }, { ...ssh, user: '-l' }, { ...ssh, port: 70000 }, { ...ssh, folder: '/b$(id)' }, { ...ssh, folder: '../x' }, { ...ssh, folder: '' },
+      { ...ssh, password: 'a\nb' }, { ...nfs, share: 'x' }, { ...nfs, folder: 'a/../../b' }, { ...nfs, options: 'a;b' }, { ...nfs, version: '9' },
+      { ...smb, name: 'Bad', share: 'a/b' }, { ...smb, name: 'Bad', user: '' }, { type: 'ftp', name: 'Bad', host: 'h' }, { ...nfs, name: '' },
+    ];
+    for (const body of bad) assert.equal((await call('POST', '/api/destinations', body)).status, 400, JSON.stringify(body));
+    assert.equal((await call('POST', '/api/destinations', { ...nfs, name: 'NAS 2' })).status, 409);
+  });
+});
+
+describe('jobs', () => {
+  let destinationId;
+  const job = (extra) => ({
+    name: 'Nextcloud', project: 'nextcloud', path: '/opt/stacks/nextcloud/', volumeMode: 'project', excludes: ['cache'],
+    containers: 'stop', format: 'archive', destinationId, schedule: '0 3 * * *', keep: 7, ...extra,
+  });
+  before(async () => {
+    destinationId = (await call('POST', '/api/destinations', { type: 'nfs', name: 'NFS', host: 'nas', share: '/x' })).body.id;
+  });
+
+  test('can be created, changed and deleted', async () => {
+    const { body } = await call('POST', '/api/jobs', job());
+    assert.equal(body.path, '/opt/stacks/nextcloud');
+    assert.equal(body.folder, 'nextcloud');
+    const [listed] = (await call('GET', '/api/state')).body.jobs;
+    assert.ok(listed.next > Date.now());
+    const renamed = await call('PUT', `/api/jobs/${body.id}`, job({ name: 'Cloud', schedule: '' }));
+    assert.equal(renamed.body.folder, 'nextcloud', 'existing backups stay where they are');
+    assert.equal(renamed.body.schedule, null);
+    const used = await call('DELETE', `/api/destinations/${destinationId}`);
+    assert.match(used.body.error, /still used by "Cloud"/);
+    assert.equal((await call('DELETE', `/api/jobs/${body.id}`)).status, 200);
+    assert.equal((await call('GET', `/api/runs/999`)).status, 404);
+  });
+
+  test('each have a folder of their own at the destination', async () => {
+    const { body: other } = await call('POST', '/api/destinations', { type: 'nfs', name: 'Other', host: 'nas', share: '/y' });
+    const { body: first } = await call('POST', '/api/jobs', job({ name: 'One', folder: '/Docker\\Büro & Co//one/' }));
+    assert.equal(first.folder, 'Docker/Büro & Co/one');
+    const taken = await call('POST', '/api/jobs', job({ name: 'Two', folder: 'docker/büro & co/ONE' }));
+    assert.equal(taken.status, 400);
+    assert.match(taken.body.error, /already used by the backup "One".*like "docker\/büro & co\/two"/);
+    await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One', folder: 'all' }));
+    assert.match((await call('POST', '/api/jobs', job({ name: 'Two', folder: 'all' }))).body.error, /like "all\/two"/);
+    await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One', folder: first.folder }));
+    const elsewhere = await call('POST', '/api/jobs', job({ name: 'Two', folder: first.folder, destinationId: other.id }));
+    assert.equal(elsewhere.status, 200, elsewhere.body.error);
+    const top = await call('PUT', `/api/jobs/${elsewhere.body.id}`, job({ name: 'Two', folder: '' }));
+    assert.equal(top.body.folder, '');
+    assert.equal((await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One' }))).body.folder, first.folder, 'kept when not sent');
+    for (const folder of ['../x', 'a/../../b', '.zfs/x', 'a*', 'a/2026-12-24T02-00-00Z']) {
+      assert.equal((await call('POST', '/api/jobs', job({ name: 'Bad', folder }))).status, 400, folder);
+      assert.equal((await call('GET', `/api/destinations/${other.id}/folders?folder=${encodeURIComponent(folder)}`)).status, 400, folder);
+    }
+    assert.equal((await call('GET', '/api/destinations/999/folders')).status, 404);
+    for (const { id } of [first, elsewhere.body]) await call('DELETE', `/api/jobs/${id}`);
+  });
+
+  test('are checked', async () => {
+    const { body: smb } = await call('POST', '/api/destinations', { type: 'smb', name: 'SMB', host: 'nas', share: 'x' });
+    const bad = [
+      job({ name: '' }), job({ path: 'relative' }), job({ path: '/' }), job({ path: '/a/../..' }), job({ extraPaths: ['/'] }), job({ destinationId: 999 }),
+      job({ schedule: '0 25 * * *' }), job({ schedule: '0 0 31 2 *' }), job({ keep: -1 }), job({ excludes: ['*'] }), job({ containers: 'explode' }),
+      job({ project: '', volumeMode: 'project' }), job({ path: '', volumeMode: 'selected', volumes: [] }), job({ volumeMode: 'selected', volumes: ['../x'] }),
+      job({ destinationId: smb.id, format: 'files' }),
+    ];
+    for (const body of bad) assert.equal((await call('POST', '/api/jobs', body)).status, 400, JSON.stringify(body));
+  });
+
+  test('sources: a VPS, or a share without Docker', async () => {
+    const ssh = { type: 'ssh', name: 'VPS', host: 'vps.example', user: 'admin', auth: 'password', password: 'hush hush', sudo: 'yes' };
+    const { body: vps, status } = await call('POST', '/api/sources', ssh);
+    assert.equal(status, 200, vps.error);
+    assert.deepEqual([vps.config.sudo, vps.config.folder], [true, undefined]);
+    const { body: nas } = await call('POST', '/api/sources', { type: 'nfs', name: 'Stacks', host: 'nas', share: '/x' });
+    const { body: state } = await call('GET', '/api/state');
+    assert.deepEqual(state.sources.map((s) => s.name), ['Stacks', 'VPS']);
+    assert.ok(!state.destinations.some((d) => d.name === 'VPS') && !JSON.stringify(state).includes('hush'));
+    assert.equal((await call('GET', `/api/destinations/${vps.id}/folders`)).status, 404);
+    assert.equal((await call('POST', '/api/sources', { type: 'local', name: 'Local', path: '/x' })).status, 400);
+    assert.equal((await call('POST', '/api/jobs', job({ destinationId: vps.id }))).status, 400);
+
+    const { body: saved } = await call('POST', '/api/jobs', job({ sourceId: vps.id }));
+    assert.equal(saved.sourceId, vps.id);
+    assert.match((await call('DELETE', `/api/sources/${vps.id}`)).body.error, /still used by "Nextcloud"/);
+    const folders = { name: 'Share', sourceId: nas.id, project: null, volumeMode: 'selected', containers: 'keep' };
+    const { body: share } = await call('POST', '/api/jobs', job({ ...folders, path: 'my\\stacks//app/' }));
+    assert.equal(share.path, '/my/stacks/app');
+    assert.equal((await call('PUT', `/api/jobs/${share.id}`, job({ ...folders, path: '/sub' }))).status, 200);
+    const bad = [
+      job({ ...folders, containers: 'stop' }), job({ ...folders, volumes: ['x'] }), job({ ...folders, project: 'x' }), job({ ...folders, path: '../x' }),
+      job({ sourceId: 999 }), job({ sourceId: destinationId }), job({ sourceId: vps.id, path: '/' }), job({ sourceId: vps.id, path: 'relative' }),
+      job({ sourceId: vps.id, path: '/a*' }), job({ sourceId: vps.id, path: '/a\nb' }),
+    ];
+    for (const body of bad) assert.equal((await call('POST', '/api/jobs', { ...body, name: 'Bad' })).status, 400, JSON.stringify(body));
+    for (const { id } of [saved, share]) await call('DELETE', `/api/jobs/${id}`);
+    assert.equal((await call('DELETE', `/api/sources/${vps.id}`)).status, 200);
+  });
+
+  test('backups are never stored inside the folders they are made of', async () => {
+    const { body: disk } = await call('POST', '/api/destinations', { type: 'local', name: 'Disk', path: '/opt/stacks/nextcloud/backups/' });
+    assert.equal(disk.config.path, '/opt/stacks/nextcloud/backups');
+    const { body: export_ } = await call('POST', '/api/sources', { type: 'nfs', name: 'Export', host: 'NAS', share: '/x' });
+    const folders = { project: null, volumeMode: 'selected', containers: 'keep' };
+    for (const body of [
+      job({ destinationId: disk.id }), job({ destinationId: disk.id, path: '/other', extraPaths: ['/opt'] }),
+      job({ ...folders, sourceId: export_.id, path: '/' }), job({ ...folders, sourceId: export_.id, path: '/nextcloud' }),
+    ]) assert.match((await call('POST', '/api/jobs', body)).body.error ?? '', /stored inside a folder/, JSON.stringify(body));
+    const { body: fine } = await call('POST', '/api/jobs', job({ destinationId: disk.id, path: '/opt/stacks/nextcloud2' }));
+    assert.ok(fine.id, fine.error);
+    const { body: moved } = await call('PUT', `/api/destinations/${disk.id}`, { name: 'Disk', path: '/opt/stacks/nextcloud2/b' });
+    assert.match(moved.error, /would be stored inside/);
+    await call('DELETE', `/api/jobs/${fine.id}`);
+  });
+
+  test('a backup goes back to where it came from, unless another place is chosen', async () => {
+    const { store, runner } = composure;
+    const { body: vps } = await call('POST', '/api/sources', { type: 'ssh', name: 'Origin', host: 'origin', user: 'root', auth: 'password', password: 'p' });
+    const { body: disk } = await call('POST', '/api/destinations', { type: 'local', name: 'Backups', path: '/srv/backups' });
+    const { body: saved } = await call('POST', '/api/jobs', job({ name: 'Restore', sourceId: vps.id, destinationId: disk.id }));
+    const backup = (dir, source) => ({
+      folder: 'restore', dir,
+      manifest: {
+        composure: 1, jobUid: store.job(saved.id).uid, jobName: 'Restore', createdAt: '2026-12-24T02:00:00Z', bytes: 1, format: 'archive', excludes: [], source,
+        parts: [{ kind: 'project', file: 'project.tar.gz', path: '/srv/app' }, { kind: 'volume', file: 'volumes/db.tar.gz', name: 'db' }],
+      },
+    });
+    store.setJobBackups(store.job(saved.id), [
+      backup('2026-12-24T02-00-00Z-00000001', { name: 'Origin', type: 'ssh', host: 'origin' }),
+      backup('2026-12-23T02-00-00Z-00000001', { name: 'Gone', type: 'ssh', host: 'gone' }),
+      backup('2026-12-22T02-00-00Z-00000001', null),
+    ]);
+    const { body: backups } = await call('GET', `/api/backups?job=${saved.id}`);
+    const by = (name) => backups.find((b) => (b.source?.name ?? null) === name);
+    assert.deepEqual([by('Origin').sourceId, by('Gone').sourceId, by(null).sourceId], [vps.id, undefined, null]);
+
+    const started = [];
+    const { startRestore } = runner;
+    runner.startRestore = (_, params) => started.push(params.sourceId);
+    const files = ['project.tar.gz'];
+    const restore = (b, extra) => call('POST', `/api/backups/${b.id}/restore`, { files, ...extra });
+    await restore(by('Origin'));
+    await restore(by('Origin'), { sourceId: null });
+    await restore(by(null));
+    assert.deepEqual(started, [vps.id, null, null]);
+    assert.match((await restore(by('Gone'))).body.error, /Choose where to restore to/);
+    assert.match((await restore(by(null), { path: '/srv' })).body.error, /"\/srv" contains the destination "Backups"/);
+    assert.equal(started.length, 3);
+    runner.startRestore = startRestore;
+    await call('DELETE', `/api/jobs/${saved.id}`);
+  });
+
+  test('missing Docker is reported instead of failing', async () => {
+    const { body } = await call('GET', '/api/docker');
+    assert.equal(body.ok, false);
+    assert.match(body.error, /Is the Docker socket mounted/);
+  });
+});
+
+test('ADMIN_PASSWORD replaces a forgotten password, and a new SECRET_KEY asks for credentials again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'composure-app-'));
+  const smb = { type: 'smb', name: 'NAS', host: 'nas', share: 'x', user: 'me', password: 'secret' };
+  const session = async (settings, action) => {
+    const c = await startComposure({ ...config, dataDir: dir, ...settings });
+    const saved = [base, cookie];
+    [base, cookie] = [`http://127.0.0.1:${c.server.address().port}`, ''];
+    try {
+      await action(c);
+    } finally {
+      [base, cookie] = saved;
+      await c.stop();
+    }
+  };
+  let id;
+  let oldCookie;
+  await session({ secretKey: 'one' }, async () => {
+    cookie = (await call('POST', '/api/setup', { password: 'forgotten' })).set.split(';')[0];
+    oldCookie = cookie;
+    id = (await call('POST', '/api/destinations', smb)).body.id;
+  });
+  await session({ secretKey: 'two', adminPassword: 'from the environment' }, async ({ store }) => {
+    cookie = oldCookie;
+    assert.equal((await call('GET', '/api/state')).status, 401, 'old sessions have ended');
+    assert.equal((await login('forgotten')).status, 401);
+    assert.equal((await login('from the environment')).status, 200);
+    assert.throws(() => store.destinationSecrets(id), /enter the credentials again/);
+    assert.equal((await call('PUT', `/api/destinations/${id}`, smb)).status, 200);
+    assert.equal(store.destinationSecrets(id).password, 'secret');
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('settings come from the environment', () => {
+  assert.deepEqual(loadConfig({ DOCKER_HOST: 'tcp://proxy:2375' }).docker, { host: 'proxy', port: 2375 });
+  assert.equal(loadConfig({}).docker.socketPath, '/var/run/docker.sock');
+  assert.throws(() => loadConfig({ DOCKER_HOST: 'ssh://x' }), /not supported/);
+  assert.throws(() => loadConfig({ PORT: 'x' }), /PORT/);
+  assert.throws(() => loadConfig({ ADMIN_PASSWORD: 'short' }), /at least 8/);
+});
