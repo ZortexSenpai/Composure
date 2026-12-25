@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, relative, sep } from 'node:path';
 import { calendar } from './calendar.js';
+import { channelInput } from './channels.js';
 import { DockerError } from './docker.js';
 import { HttpError, badRequest, conflict, notFound } from './errors.js';
 import { findProjects } from './projects.js';
@@ -79,8 +80,17 @@ function unique(what, action) {
   }
 }
 
-/** @param {{store: object, docker: object, runner: object, scheduler: object, auth: object, version: string, publicDir: string}} deps */
-export function createApp({ store, hosts, runner, scheduler, auth, version, publicDir }) {
+/** Saved credentials, or undefined after SECRET_KEY has changed. Entering them again must still be possible. */
+function readable(read) {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+/** @param {{store: object, docker: object, runner: object, scheduler: object, notifier: object, auth: object, version: string, publicDir: string}} deps */
+export function createApp({ store, hosts, runner, scheduler, notifier, auth, version, publicDir }) {
   const staticFiles = loadStatic(publicDir);
 
   const find = (what, row) => {
@@ -91,6 +101,7 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
   const source = (id) => find('source', store.source(id));
   const job = (id) => find('backup', store.job(id));
   const backup = (id) => find('backup', store.backup(id));
+  const channel = (id) => find('notification', store.channel(id));
 
   const showPlace = (d) => ({ ...d, fingerprint: fingerprint(d.config.hostKey) });
   const showRun = (run) => run && { ...run, containers: undefined, progress: runner.progress(run.id) };
@@ -106,6 +117,7 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
     sourceId: origin({ jobId: b.jobId, manifest }),
     source: manifest.source ?? null,
     format: manifest.format,
+    encrypted: Boolean(manifest.encryption),
     jobName: manifest.jobName,
     host: manifest.host,
     project: manifest.project,
@@ -144,6 +156,7 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
       for (const j of store.jobs().filter((other) => id && other[key] === id)) {
         const places = { source: j.sourceId && store.source(j.sourceId), destination: store.destination(j.destinationId), [role]: input };
         if (containsItself(j, places.source, places.destination)) throw badRequest(`The backups of "${j.name}" would be stored inside a folder that it backs up`);
+        if (places.destination.config.encrypted && j.format === 'files') throw badRequest(`"${j.name}" is stored here as plain files, which cannot be encrypted. Change it to compressed archives first, or give it another destination.`);
       }
       return showPlace(get(unique('destination or source', () => store.saveDestination(id, input))));
     };
@@ -152,14 +165,10 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
       [`PUT /api/${role}s/:id`]: async ({ id, body }) => {
         const existing = get(id);
         idle(id);
-        // Unreadable after SECRET_KEY has changed. Entering them again must still be possible.
-        let saved = {};
-        try {
-          saved = store.destinationSecrets(id);
-        } catch {
-          // fall through: placeInput asks for whatever is missing
-        }
-        return save(id, await placeInput(role, body, existing, saved));
+        return save(id, await placeInput(role, body, existing, {
+          secrets: readable(() => store.destinationSecrets(id)),
+          passwords: readable(() => store.destinationPasswords(id)),
+        }));
       },
       [`DELETE /api/${role}s/:id`]: ({ id }) => {
         const { name } = get(id);
@@ -204,6 +213,7 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
           backups: stats.byJob.get(j.id) ?? null,
         })),
         active: store.activeRuns().map(showRun),
+        channels: store.channels(),
       };
     },
 
@@ -232,6 +242,21 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
     'GET /api/destinations/:id/folders': ({ id, params }) => {
       destination(id);
       return runner.browseDestination(id, destinationFolder(params.get('folder')));
+    },
+
+    'POST /api/channels': ({ body }) => channel(unique('notification', () => store.saveChannel(null, channelInput(body, null)))),
+    'PUT /api/channels/:id': ({ id, body }) => {
+      const input = channelInput(body, channel(id), readable(() => store.channelSecrets(id)));
+      unique('notification', () => store.saveChannel(id, input));
+      return channel(id);
+    },
+    'DELETE /api/channels/:id': ({ id }) => {
+      channel(id);
+      store.deleteChannel(id);
+    },
+    'POST /api/channels/:id/test': ({ id }) => {
+      channel(id);
+      return notifier.test(id);
     },
 
     'POST /api/jobs': ({ body }) => {

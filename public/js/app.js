@@ -4,6 +4,7 @@ import { activityPage, runPage } from './activity.js';
 import { backupsPage, jobPage } from './backups.js';
 import { calendarPage } from './calendar.js';
 import { jobForm } from './job-form.js';
+import { notificationForm } from './notifications.js';
 import { placeForm, placePage, placesPage } from './places.js';
 import { loginPage, settingsPage } from './settings.js';
 import { api, h } from './util.js';
@@ -26,6 +27,8 @@ const ROUTES = [
   [/^activity$/, activityPage],
   [/^runs\/(\d+)$/, (id) => runPage(Number(id))],
   [/^settings$/, settingsPage],
+  [/^notifications\/new$/, () => notificationForm()],
+  [/^notifications\/(\d+)$/, (id) => notificationForm(Number(id))],
 ];
 
 const root = document.getElementById('page');

@@ -10,6 +10,7 @@ import { Auth } from './auth.js';
 import { openDatabase } from './db.js';
 import { Docker } from './docker.js';
 import { Hosts, removeStaleLogins } from './hosts.js';
+import { Notifier } from './notifier.js';
 import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { createSecretBox } from './secrets.js';
@@ -25,10 +26,11 @@ export async function startComposure(config) {
   const docker = new Docker(config.docker);
   const workers = new Workers(docker, { image: config.workerImage, instance: store.setting('instance') });
   const hosts = new Hosts({ store, docker });
-  const runner = new Runner({ store, hosts, workers, version });
+  const notifier = new Notifier({ store });
+  const runner = new Runner({ store, hosts, workers, version, notifier });
   const scheduler = new Scheduler({ store, runner });
   const auth = await Auth.create({ store, adminPassword: config.adminPassword, disabled: config.disableAuth });
-  const handler = createApp({ store, hosts, runner, scheduler, auth, version, publicDir: fileURLToPath(new URL('../public', import.meta.url)) });
+  const handler = createApp({ store, hosts, runner, scheduler, notifier, auth, version, publicDir: fileURLToPath(new URL('../public', import.meta.url)) });
 
   const server = createServer((req, res) => {
     handler(req, res).catch((err) => {
@@ -44,7 +46,8 @@ export async function startComposure(config) {
   });
   scheduler.start();
   await removeStaleLogins();
-  const recovered = runner.recover();
+  // Only from then on: without Docker, there are no backups, so nothing should look alive.
+  const recovered = runner.recover().then(() => notifier.start());
 
   return {
     server, store, runner, scheduler, recovered, version,
@@ -53,6 +56,7 @@ export async function startComposure(config) {
       server.close();
       server.closeAllConnections();
       await runner.stop();
+      await notifier.stop();
       db.close();
     },
   };

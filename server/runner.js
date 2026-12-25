@@ -6,18 +6,21 @@
 // on another computer that cannot be reached any more, it keeps trying.
 
 import { setTimeout as sleep } from 'node:timers/promises';
+import { EXTENSION as ENCRYPTED } from '../worker/age.js';
 import { dirName, slug } from '../worker/names.js';
 import { conflict, notFound } from './errors.js';
 import { affectedContainers, containerName, dependencies, findProjects, startOrder, volumePath } from './projects.js';
 import { Cancelled } from './worker.js';
 
 const HEALTH_TIMEOUT = 120_000;
+/** For how long a volume that is gone is mentioned: a week, and at least a few backups. */
+const REMIND = { time: 7 * 86_400_000, backups: 3 };
 const list = (names) => new Intl.ListFormat('en').format(names);
 const dateFormat = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 
 export class Runner {
-  constructor({ store, hosts, workers, version, retryDelay = 10_000 }) {
-    Object.assign(this, { store, hosts, workers, version, retryDelay });
+  constructor({ store, hosts, workers, version, notifier = null, retryDelay = 10_000 }) {
+    Object.assign(this, { store, hosts, workers, version, notifier, retryDelay });
     this.queue = [];
     this.waiting = new Map(); // runs that only have to start containers again on an unreachable computer
     this.active = null;
@@ -163,6 +166,7 @@ export class Runner {
       error = this.#failure(run, error, problems);
     }
     this.store.updateRun(run.id, { status, error, finished_at: Date.now() });
+    this.notifier?.ended(this.store.run(run.id));
     this.store.trimRuns();
   }
 
@@ -180,7 +184,9 @@ export class Runner {
 
   async #keepStarting(run, outcome, unreachable, log, signal) {
     const names = list(run.containers.map((c) => c.name));
-    log('error', `${unreachable}. These containers are still stopped: ${names}. Composure keeps trying to start them.`);
+    const message = `${unreachable}. These containers are still stopped: ${names}. Composure keeps trying to start them.`;
+    log('error', message);
+    this.notifier?.stuck(run, message);
     let problems = [`${names} (${unreachable})`];
     try {
       for (let delay = this.retryDelay; ; delay = Math.min(delay * 2, 600_000)) {
@@ -216,7 +222,7 @@ export class Runner {
   }
 
   #destination(id) {
-    return this.#access(this.store.destination(id));
+    return { ...this.#access(this.store.destination(id)), passwords: this.store.destinationPasswords(id) };
   }
 
   #source(id) {
@@ -254,7 +260,8 @@ export class Runner {
     const [containers, volumes, info] = this.#needsDocker(job)
       ? await this.hosts.use(job.sourceId, (docker) => Promise.all([docker.containers(), docker.volumes(), docker.info()]))
       : [[], [], null];
-    const { parts, mounts } = this.#backupParts(job, source, containers, volumes, log);
+    const encrypted = Boolean(destination.config.encrypted);
+    const { parts, mounts, hold } = this.#backupParts(job, source, containers, volumes, log, encrypted);
     const created = new Date();
     const dir = dirName(created, job.uid);
     const leftovers = this.store.leftovers(job.id, job.destinationId);
@@ -277,11 +284,11 @@ export class Runner {
         source,
         destination: this.#destination(job.destinationId),
         stops: job.containers !== 'keep',
-        uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, parts,
+        uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, hold, parts,
         leftovers: leftovers.map((l) => ({ folder: l.folder, dir: l.dir })),
         previousDir: previous?.dir ?? null,
         manifest: {
-          composure: 1,
+          composure: encrypted ? 2 : 1,
           version: this.version,
           jobUid: job.uid,
           jobName: job.name,
@@ -291,6 +298,7 @@ export class Runner {
           createdAt: created.toISOString(),
           format: job.format,
           excludes: job.excludes,
+          encryption: encrypted ? { format: 'age' } : undefined,
         },
       },
       {
@@ -316,8 +324,8 @@ export class Runner {
   }
 
   /** What to back up: as mounts from this host, or with the paths to read them "from" on a source. */
-  #backupParts(job, source, containers, volumes, log) {
-    const extension = job.format === 'archive' ? '.tar.gz' : '';
+  #backupParts(job, source, containers, volumes, log, encrypted) {
+    const extension = job.format === 'archive' ? `.tar.gz${encrypted ? ENCRYPTED : ''}` : '';
     const parts = [];
     const mounts = [];
     const add = (type, name, part, from = name) => {
@@ -335,10 +343,12 @@ export class Runner {
     }
 
     let wanted = job.volumes;
+    let hold = [];
     if (job.volumeMode === 'project') {
       const project = findProjects(containers, volumes).find((p) => p.name === job.project);
       if (!project) log('warning', `Docker knows no containers or volumes of the project "${job.project}", so no volumes are backed up`);
       wanted = project?.volumes ?? [];
+      hold = this.#missingVolumes(job, wanted, volumes, log);
     }
     for (const name of wanted) {
       const volume = volumes.find((v) => v.Name === name);
@@ -354,7 +364,31 @@ export class Runner {
       add('volume', name, { kind: 'volume', name, labels: volume.Labels ?? {}, label: `volume ${name}`, file: `volumes/${name}`, excludes: [] }, from);
     }
     if (!parts.length) throw new Error('There is nothing to back up: no folder is set and no volumes were found');
-    return { parts, mounts };
+    return { parts, mounts, hold };
+  }
+
+  /**
+   * Warns about volumes that are in earlier backups but do not belong to the project now, for a week.
+   * Returns the directories of the newest backups with them: until then, they are not too old to keep.
+   */
+  #missingVolumes(job, wanted, volumes, log) {
+    const seen = new Set(wanted);
+    const hold = new Set();
+    for (const backup of this.store.backups({ jobId: job.id })) {
+      const { manifest, createdAt } = backup;
+      if (manifest.project !== job.project) continue;
+      const names = manifest.parts.filter((p) => p.kind === 'volume' && !seen.has(p.name)).map((p) => p.name);
+      names.forEach((name) => seen.add(name));
+      if (Date.now() - createdAt > REMIND.time && this.store.completedSince(job.id, createdAt) >= REMIND.backups) continue;
+      for (const name of names) {
+        const exists = volumes.some((v) => v.Name === name);
+        log('warning', `The volume "${name}" is missing from this backup: ${exists ? `no container of the project "${job.project}" uses it at the moment` : 'it does not exist any more'}. `
+          + `The newest backup with it is from ${dateFormat.format(createdAt)}. If you still need the volume, ${exists ? 'start the project again, or choose its volumes one by one' : 'restore it from there'}. `
+          + 'Otherwise ignore this: the warning ends by itself.');
+        if (backup.destinationId === job.destinationId && backup.folder === job.folder) hold.add(backup.dir);
+      }
+    }
+    return [...hold];
   }
 
   async #restore(run, active, log) {
@@ -395,7 +429,7 @@ export class Runner {
         op: 'restore',
         source,
         destination: this.#destination(backup.destinationId),
-        folder: backup.folder, dir: backup.dir, format: manifest.format,
+        folder: backup.folder, dir: backup.dir, format: manifest.format, encryption: manifest.encryption,
         parts: chosen.map(({ file, bytes, size, files: count, sha256, kind, name, path: target, to = target }, i) => ({
           file, bytes, size, files: count, sha256,
           ...(source ? { to } : { root: `src/${i}` }),
@@ -529,8 +563,8 @@ export class Runner {
 
   async scanDestination(id) {
     const folders = [...new Set(this.store.backups({ destinationId: id }).map((b) => b.folder))];
-    const { backups } = await this.#work({ op: 'scan', destination: this.#destination(id), folders });
-    return this.store.syncBackups(id, backups);
+    const { backups, locked } = await this.#work({ op: 'scan', destination: this.#destination(id), folders });
+    return { ...this.store.syncBackups(id, backups), locked };
   }
 
   /** Lists the folders in a folder, or in the closest one above it that exists: at a destination, … */

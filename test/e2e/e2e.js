@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const GROUP = process.argv[2];
@@ -308,8 +309,8 @@ async function overFlakyConnection(format, place = { type: 'ssh', host: '127.0.0
   }
 }
 
-const connectNfs = async (name = 'NFS') => {
-  const nfs = await add({ type: 'nfs', name, host: '127.0.0.1', share: `${DIR}/nfs`, folder: 'composure/backups' });
+const connectNfs = async (more = {}) => {
+  const nfs = await add({ type: 'nfs', name: 'NFS', host: '127.0.0.1', share: `${DIR}/nfs`, folder: 'composure/backups', ...more });
   assert.ok((await test(nfs)).free > 0);
   return nfs;
 };
@@ -501,7 +502,7 @@ const GROUPS = {
       assert.equal((await browse(nested)).backups, 1);
 
       const whole = await add({ ...login, name: 'Whole bucket', folder: '' });
-      assert.deepEqual(await api('POST', `/api/destinations/${whole.id}/scan`), { found: 1, added: 1, removed: 0 });
+      assert.deepEqual(await api('POST', `/api/destinations/${whole.id}/scan`), { found: 1, added: 1, removed: 0, locked: false });
       const [found] = await api('GET', `/api/backups?destination=${whole.id}`);
       assert.equal(found.folder, `my docker/${nested}`);
       const restored = await finish((await api('POST', `/api/backups/${found.id}/restore`, { files: ['project.tar.gz'], path: `${DIR}/stacks/copy` })).run);
@@ -660,6 +661,115 @@ const GROUPS = {
     });
     await sharesUnchangedFiles('VPS files', (...args) => sudo('find', `${DIR}/local/vps-files`, ...args));
     await backupAndRestore('VPS to SSH', await connectSsh(), 'files', vps.id);
+  },
+
+  async encrypted() {
+    const encryptionPassword = 'correct hörse "$battery';
+    const nfs = await connectNfs({ encrypted: 'yes', encryptionPassword });
+    await backupAndRestore('Encrypted', nfs, 'archive');
+    await check('encrypted: nothing is readable, except with the age tool and the password', async () => {
+      const folder = `${DIR}/nfs/composure/backups/encrypted-archive`;
+      const [dir] = sudo('ls', '-r', folder).split('\n');
+      const files = sudo('find', `${folder}/${dir}`, '-type', 'f', '-printf', '%P\n').split('\n').sort();
+      assert.deepEqual(files, ['manifest.json', 'project.tar.gz.age', `volumes/${DEMO}_db.tar.gz.age`]);
+      assert.ok(!sudo('cat', `${folder}/${dir}/manifest.json`).includes('battery'));
+      for (const file of files.slice(1)) assert.equal(sudo('head', '-n1', `${folder}/${dir}/${file}`), 'age-encryption.org/v1');
+      mkdirSync(`${DIR}/by-hand`);
+      const command = 'age -d /backup/project.tar.gz.age | tar -xzpf - -C /out';
+      docker('run', '--rm', '-e', `PASSWORD=${encryptionPassword}`, '-v', `${folder}/${dir}:/backup:ro`, '-v', `${DIR}/by-hand:/out`, 'composure-e2e-servers',
+        'expect', '-c', `spawn sh -c "${command}"; expect "passphrase:"; send -- "$env(PASSWORD)\r"; expect eof; exit [lindex [wait] 3]`);
+      assert.equal(sudo('cat', `${DIR}/by-hand/.env`), 'PASSWORD=secret');
+    });
+
+    const login = { type: 'ssh', host: '127.0.0.1', port: SSH_PORT, user: 'root', folder: '/srv/ssh', auth: 'password', password: 'root-pass' };
+    await check('encrypted, over SSH: a new installation needs the password that was used', async () => {
+      const ssh = await add({ ...login, name: 'SSH', encrypted: 'yes', encryptionPassword });
+      const { id } = await api('POST', '/api/jobs', job('Encrypted SSH', ssh.id));
+      const before = fingerprint();
+      await succeed((await api('POST', `/api/jobs/${id}/run`)).run);
+
+      const other = await add({ ...login, name: 'New installation' });
+      const scan = () => api('POST', `/api/destinations/${other.id}/scan`);
+      assert.deepEqual(await scan(), { found: 1, added: 1, removed: 0, locked: true });
+      const [backup] = await api('GET', `/api/backups?destination=${other.id}`);
+      assert.equal(backup.encrypted, true);
+      const restore = async () => finish((await api('POST', `/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file) })).run);
+      change();
+      const [changed, running] = [fingerprint(), startedAt()];
+      assert.match((await restore()).error, /encrypted, and there is no password saved for "New installation"/);
+      const save = (password) => api('PUT', `/api/destinations/${other.id}`, { ...login, name: other.name, encrypted: 'yes', encryptionPassword: password });
+      await save('not the right one');
+      assert.match((await restore()).error, /none of the passwords saved for "New installation" fits.*Nothing was changed/);
+      assert.deepEqual([fingerprint(), startedAt()], [changed, running]);
+
+      await save(encryptionPassword);
+      await save('a new password for later');
+      assert.equal((await scan()).locked, false);
+      const run = await restore();
+      assert.equal(run.status, 'success', run.text);
+      assert.equal(fingerprint(), before);
+      allRunning();
+    });
+  },
+
+  async notifications() {
+    const received = [];
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      received.push(JSON.parse(body));
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, '0.0.0.0', resolve));
+    const host = docker('network', 'inspect', 'bridge', '-f', '{{(index .IPAM.Config 0).Gateway}}');
+    try {
+      await check('notifications: a test arrives', async () => {
+        const { id } = await api('POST', '/api/channels', { type: 'webhook', name: 'Hook', events: 'problems', url: `http://${host}:${server.address().port}/` });
+        assert.deepEqual(await api('POST', `/api/channels/${id}/test`), { ok: true, error: null });
+        assert.equal(received.pop().status, 'test');
+      });
+      await check('a volume that disappears causes a warning, and its last backup is kept', async () => {
+        const nfs = await connectNfs();
+        const { id } = await api('POST', '/api/jobs', job('Volumes', nfs.id, { keep: 1 }));
+        const backUp = async () => {
+          await sleep(1100);
+          return finish((await api('POST', `/api/jobs/${id}/run`)).run);
+        };
+        const before = fingerprint();
+        assert.equal((await backUp()).status, 'success');
+        assert.equal(received.length, 0);
+        const [complete] = await api('GET', `/api/backups?job=${id}`);
+        docker('compose', '-p', DEMO, '--project-directory', PROJECT, 'down', '-v');
+        for (const count of [2, 2]) {
+          const run = await backUp();
+          assert.equal(run.status, 'warning', run.text);
+          assert.match(run.text, new RegExp(`"${DEMO}_db" is missing from this backup: it does not exist any more`));
+          const kept = await api('GET', `/api/backups?job=${id}`);
+          assert.deepEqual([kept.length, kept.at(-1).id], [count, complete.id]);
+          await until('the notification has arrived', () => received.length);
+          const { title, message, status } = received.pop();
+          assert.deepEqual([title, status], ['Backup completed with warnings: Volumes', 'warning']);
+          assert.match(message, new RegExp(`${DEMO}_db`));
+        }
+        await succeed((await api('POST', `/api/backups/${complete.id}/restore`, { files: complete.parts.map((p) => p.file) })).run);
+        docker('compose', '-p', DEMO, '--project-directory', PROJECT, 'up', '-d', '--wait');
+        assert.equal(fingerprint(), before);
+        assert.equal((await backUp()).status, 'success');
+        assert.equal((await api('GET', `/api/backups?job=${id}`)).length, 1);
+      });
+      await check('a failed backup is reported with its reason', async () => {
+        const bad = await add({ type: 'nfs', name: 'Wrong export', host: '127.0.0.1', share: '/does/not/exist', folder: '' });
+        const { id } = await api('POST', '/api/jobs', job('Unreachable', bad.id));
+        await finish((await api('POST', `/api/jobs/${id}/run`)).run);
+        await until('the notification has arrived', () => received.length);
+        const { title, message } = received.pop();
+        assert.equal(title, 'Backup failed: Unreachable');
+        assert.match(message, /Cannot mount the NFS share/);
+      });
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
   },
 
   async shares() {

@@ -7,7 +7,7 @@ import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { directories, mountShare, requireInside, unmount } from './mounts.js';
-import { MANIFEST, MAX_DEPTH, backupPath, folderProblem, isBackupDir, joinPath } from './names.js';
+import { MANIFEST, MANIFEST_VERSIONS, MAX_DEPTH, backupPath, folderProblem, isBackupDir, joinPath } from './names.js';
 import { report } from './report.js';
 import { retry, rsync } from './rsync.js';
 import { S3 } from './s3.js';
@@ -16,7 +16,7 @@ import { SSH_HOST, sshAccess } from './ssh.js';
 function parseManifest(text) {
   try {
     const manifest = JSON.parse(text);
-    return manifest?.composure === 1 ? manifest : null;
+    return MANIFEST_VERSIONS.includes(manifest?.composure) ? manifest : null;
   } catch {
     return null; // not one of ours, or damaged: leave it alone
   }

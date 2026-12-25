@@ -1,3 +1,4 @@
+import { notificationsCard } from './notifications.js';
 import { api, button, field, form, h, input, toast } from './util.js';
 
 export function loginPage({ setup }, done) {
@@ -32,6 +33,7 @@ export function settingsPage() {
           h('dt', {}, 'Docker'), h('dd', {}, docker.ok ? `Connected to ${docker.host} (Docker ${docker.version})` : h('span', { class: 'bad' }, docker.error)),
           h('dt', {}, 'Time zone'), h('dd', {}, state.timeZone, h('span', { class: 'muted' }, ' – schedules use it; set it with the TZ variable')),
           h('dt', {}, 'Version'), h('dd', {}, state.version))),
+      notificationsCard(state),
       h('section', { class: 'card' },
         h('h2', {}, 'Password'),
         state.authDisabled

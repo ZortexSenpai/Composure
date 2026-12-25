@@ -5,9 +5,14 @@
 //   <folder>/<dir>/volumes/<name>.tar.gz
 //   <folder>/<dir>/folders/<name>.tar.gz
 //
+// Encrypted archives end in .tar.gz.age.
+//
 // <folder> is chosen per job. It may be nested, or empty for the destination's own folder.
 
 export const MANIFEST = 'manifest.json';
+
+/** 2 is for encrypted backups: versions that do not know them must not try to restore them. */
+export const MANIFEST_VERSIONS = [1, 2];
 
 /** How many levels deep a job's folder may be. Looking for backups goes no deeper. */
 export const MAX_DEPTH = 6;

@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-all=(nfs nfs-files smb ssh ssh-files ssh-root ssh-flaky ssh-flaky-files interrupted vps vps-files shares s3 s3-flaky)
+all=(nfs nfs-files smb ssh ssh-files ssh-root ssh-flaky ssh-flaky-files interrupted vps vps-files shares s3 s3-flaky encrypted notifications)
 groups=("${@:-${all[@]}}")
 root="${E2E_DIR:-/var/tmp/composure-e2e}"
 

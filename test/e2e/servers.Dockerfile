@@ -1,6 +1,6 @@
-# An SMB share and an SSH server to back up to, for the end-to-end tests only.
+# An SMB share and an SSH server to back up to, and the age tool, for the end-to-end tests only.
 FROM alpine:3.23
-RUN apk add --no-cache acl attr findutils openssh-server rsync samba-server samba-common-tools \
+RUN apk add --no-cache acl age attr expect findutils openssh-server rsync samba-server samba-common-tools \
  && adduser -D backup \
  && echo 'backup:ssh pass, "word"' | chpasswd && echo 'root:root-pass' | chpasswd \
  && install -d -o backup -g backup -m 700 /home/backup/.ssh /srv/smb \

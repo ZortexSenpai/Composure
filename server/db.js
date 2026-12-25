@@ -94,6 +94,33 @@ const MIGRATIONS = [
   ALTER TABLE jobs ADD COLUMN source_id INTEGER REFERENCES destinations(id);    -- NULL: this Docker host
   ALTER TABLE runs ADD COLUMN source_id INTEGER;  -- where the data is read, or restored to
   `,
+  // Encryption of backups, and notifications.
+  `
+  ALTER TABLE destinations ADD COLUMN passwords TEXT; -- encrypted JSON array: for the backups, the current one first
+
+  CREATE TABLE channels (           -- where notifications go
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,             -- see channels.js
+    config TEXT NOT NULL,           -- JSON, nothing secret
+    secrets TEXT,                   -- encrypted JSON
+    events TEXT NOT NULL,           -- failures | problems | all
+    error TEXT,                     -- why the last message could not be sent
+    attempts INTEGER NOT NULL DEFAULT 0, -- failed ones in a row
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE messages (           -- waiting to be sent
+    id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,          -- JSON
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX messages_channel ON messages (channel_id, id);
+
+  ALTER TABLE runs ADD COLUMN reported TEXT; -- the text of the notification about it
+  `,
 ];
 
 export function openDatabase(file) {

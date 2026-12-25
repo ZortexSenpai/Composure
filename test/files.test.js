@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { decrypt, encrypt, findPassword, passwordCheck } from '../worker/age.js';
 import { excludeMatcher, excludeProblem, rsyncExcludes } from '../worker/excludes.js';
 import { checkSpace, clear, distrustRecent, listFiles, pack, sha256, unpack } from '../worker/files.js';
 import { backupPath, dirName, folderProblem, slug } from '../worker/names.js';
@@ -162,6 +163,64 @@ describe('packing', () => {
     const { changed } = await pack({ root, listFile: `${target}.list`, target });
     assert.equal(changed, 1);
     assert.deepEqual(members(target), ['.', './a']);
+  });
+});
+
+describe('encryption', () => {
+  const password = 'correct hörse battery';
+  // Made with "age -p" 1.2.1.
+  const official = Buffer.from('YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCA3UjhqREE4TmJJZnhkMzNnQVRlWjhRIDE4ClFIT1RVQlRwckY5Vmd3TmVhZ0RrZUZGZE03cWpuREQ0K0RTaXR4dnhlbEkKLS0tIFdzem54MlhnMzRCKy9ScmhpdHFLM2p0Q29jRlZ0RFNoZGoxZXJTTktBcXMKzG/15Q0bz8hmGPKNmJAO/zrC1R5EyBt9ijmOrHK/HIGmfnQprDzU2zwJfgZ8gLl1vj44IClvgg==', 'base64');
+  const through = async (stream, data, size = data.length || 1) => {
+    const out = stream.toArray();
+    for (let i = 0; i < data.length; i += size) stream.write(data.subarray(i, i + size));
+    stream.end();
+    return Buffer.concat(await out);
+  };
+
+  test('reads what the age tool has written, however it arrives', async () => {
+    for (const size of [1, 50, 1000]) assert.equal((await through(decrypt(password), official, size)).toString(), 'Grüße aus dem Backup\n');
+    await assert.rejects(through(decrypt('correct horse battery'), official), /password is wrong/);
+  });
+
+  test('brings back every length, and notices every change', async () => {
+    const piece = 65_536;
+    const data = Buffer.alloc(3 * piece, 'some data ');
+    // Together, because making the key from the password takes long on purpose.
+    await Promise.all([0, 1, piece - 1, piece, piece + 1, 3 * piece].map(async (length) => {
+      const plain = data.subarray(0, length);
+      const sealed = await through(encrypt(password), plain, 50_000);
+      assert.ok((await through(decrypt(password), sealed, 70_000)).equals(plain), `${length} bytes`);
+    }));
+    const sealed = await through(encrypt(password), data);
+    const start = sealed.length - 3 * (piece + 16);
+    const changed = Buffer.from(sealed);
+    changed[start + 100_000] ^= 1;
+    const swapped = Buffer.concat([sealed.subarray(0, start), sealed.subarray(start + piece + 16, start + 2 * (piece + 16)), sealed.subarray(start, start + piece + 16), sealed.subarray(start + 2 * (piece + 16))]);
+    const bad = { changed, swapped, 'cut off': sealed.subarray(0, start + 2 * (piece + 16)), longer: Buffer.concat([sealed, Buffer.from('x')]), 'only a header': sealed.subarray(0, 50) };
+    await Promise.all(Object.entries(bad).map(([what, data]) => assert.rejects(through(decrypt(password), data), /damaged or incomplete/, what)));
+  });
+
+  test('archives are unpacked with the right password only', async () => {
+    const root = folder({ '.env': 'TOKEN=visible' });
+    const target = join(temp, 'secret.tar.gz.age');
+    listFiles(root, [], `${target}.list`);
+    const { bytes, sha256: hash } = await pack({ root, listFile: `${target}.list`, target, password });
+    assert.deepEqual([statSync(target).size, await sha256(target)], [bytes, hash]);
+    assert.ok(!readFileSync(target).includes('.env'));
+    const out = folder();
+    await unpack({ archive: target, target: out, password });
+    assert.equal(readFileSync(join(out, '.env'), 'utf8'), 'TOKEN=visible');
+    await assert.rejects(unpack({ archive: target, target: folder(), password: 'another one' }), /password is wrong/);
+    writeFileSync(target, readFileSync(target).subarray(0, -1));
+    await assert.rejects(unpack({ archive: target, target: folder(), password }), /damaged or incomplete/);
+  });
+
+  test('the right password is found among several', async () => {
+    const check = await passwordCheck(password);
+    assert.equal(await findPassword(['new password', password], check), password);
+    assert.equal(await findPassword(['new password'], check), null);
+    assert.equal(await findPassword([], check), null);
+    await assert.rejects(findPassword([password], 'x'), /damaged/);
   });
 });
 
