@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.6.0](https://github.com/ZortexSenpai/Composure/compare/v1.5.0...v1.6.0) (2026-12-25)
+
+### Features
+
+* download a backup as one file ([7cbe6e1](https://github.com/ZortexSenpai/Composure/commit/7cbe6e1b2e1c362a96d64f2551cfe286f70fa4df))
+
+### Bug Fixes
+
+* leave excluded files out of plain-file backups ([a9968fb](https://github.com/ZortexSenpai/Composure/commit/a9968fb814106ac4e32434662b81f0635a927bc5))
+
 ## [1.5.0](https://github.com/ZortexSenpai/Composure/compare/v1.4.0...v1.5.0) (2026-12-25)
 
 ### Features
