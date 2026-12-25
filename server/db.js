@@ -121,6 +121,8 @@ const MIGRATIONS = [
 
   ALTER TABLE runs ADD COLUMN reported TEXT; -- the text of the notification about it
   `,
+  // A backup can have its own password instead of the one of its destination.
+  'ALTER TABLE jobs ADD COLUMN password TEXT; -- encrypted, for new backups. NULL: as the destination says',
 ];
 
 export function openDatabase(file) {

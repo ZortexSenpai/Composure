@@ -119,11 +119,55 @@ test('an encrypted destination gets encrypted archives, and restores with every 
   await ended(runner.startBackup(job));
   const [input] = workerJobs;
   assert.deepEqual(input.parts.map((p) => p.file), ['project.tar.gz.age', 'volumes/app_db.tar.gz.age']);
-  assert.deepEqual([input.manifest.composure, input.manifest.encryption, input.destination.passwords], [2, { format: 'age' }, ['old one']]);
+  assert.deepEqual([input.manifest.composure, input.manifest.encryption, input.password], [2, { format: 'age' }, 'old one']);
   save(['new one', 'old one']);
   const [backup] = store.backups({ jobId: job.id });
   await ended(runner.startRestore(backup, { files: ['project.tar.gz.age'], path: null }));
-  assert.deepEqual([workerJobs.at(-1).encryption, workerJobs.at(-1).destination.passwords], [{ format: 'age' }, ['new one', 'old one']]);
+  assert.deepEqual([workerJobs.at(-1).encryption, workerJobs.at(-1).passwords], [{ format: 'age' }, ['new one', 'old one']]);
+});
+
+test('a password of its own counts more than the destination, and is never replaced by another one', async () => {
+  const saveJob = (password) => store.saveJob(job.id, { ...job, password });
+  const saveDestination = (encrypted, passwords) => store.saveDestination(job.destinationId, { name: 'NAS', type: 'nfs', config: { host: 'nas', encrypted }, secrets: {}, passwords });
+  const backUp = async () => {
+    const { status } = await ended(runner.startBackup(store.job(job.id)));
+    const { password, manifest: { composure, encryption }, parts } = workerJobs.at(-1);
+    return [status, password, composure, encryption, parts[0].file];
+  };
+  const encrypted = (password) => ['success', password, 2, { format: 'age' }, 'project.tar.gz.age'];
+  saveJob('its own');
+  assert.deepEqual(await backUp(), encrypted('its own'));
+  saveDestination(true, ['of the destination']);
+  assert.deepEqual(await backUp(), encrypted('its own'));
+  const [backup] = store.backups({ jobId: job.id });
+  saveJob(null);
+  assert.deepEqual(await backUp(), encrypted('of the destination'));
+  await ended(runner.startRestore(backup, { files: ['project.tar.gz.age'], path: null }));
+  assert.deepEqual(workerJobs.at(-1).passwords, ['of the destination', 'its own']);
+  saveDestination(undefined, ['of the destination']);
+  assert.deepEqual(await backUp(), ['success', null, 1, undefined, 'project.tar.gz']);
+
+  // For example after SECRET_KEY has changed.
+  saveJob('its own');
+  store.secretBox.open = () => assert.fail('The saved credentials cannot be decrypted');
+  const count = workerJobs.length;
+  const run = await ended(runner.startBackup(store.job(job.id)));
+  assert.deepEqual([run.status, workerJobs.length], ['failed', count]);
+  assert.match(run.error, /cannot be decrypted/);
+});
+
+test('before a restore, the password of the backup has to be known', async () => {
+  const backup = { destinationId: job.destinationId, manifest: { encryption: { format: 'age', check: 'the check' } } };
+  work = async ({ passwords }) => ({ fits: passwords.includes('the right one') });
+  await runner.unlock({ destinationId: job.destinationId, manifest: {} }, '');
+  await assert.rejects(runner.unlock(backup, ''), { status: 423, message: /password is not saved here/ });
+  assert.equal(workerJobs.length, 0, 'there was nothing to try');
+  await assert.rejects(runner.unlock(backup, 'a wrong one'), { status: 423, message: /not the password of this backup/ });
+  assert.deepEqual(store.otherPasswords(), []);
+  await runner.unlock(backup, 'the right one');
+  assert.deepEqual(workerJobs.at(-1), { op: 'unlock', passwords: ['the right one'], check: 'the check' });
+  await runner.unlock(backup, '');
+  assert.deepEqual(store.otherPasswords(), ['the right one'], 'it is remembered');
 });
 
 test('a volume that is gone is mentioned, and its last backup kept, for a week', async () => {

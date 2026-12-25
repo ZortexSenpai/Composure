@@ -97,7 +97,7 @@ export class Store {
     return row?.secrets ? this.secretBox.open(row.secrets) : {};
   }
 
-  /** The passwords for the backups at a destination: the current one, and those that older backups may have. */
+  /** The passwords of a destination: the current one, and those that older backups may have. */
   destinationPasswords(id) {
     const row = this.sql('SELECT passwords FROM destinations WHERE id = ?').get(id);
     return row?.passwords ? this.secretBox.open(row.passwords) : [];
@@ -132,32 +132,63 @@ export class Store {
     this.sql('DELETE FROM destinations WHERE id = ?').run(id);
   }
 
+  /** Passwords that some backups have, but no destination: their jobs had their own, or they were entered to restore them. */
+  otherPasswords() {
+    const sealed = this.setting('other_passwords');
+    try {
+      return sealed ? this.secretBox.open(sealed) : [];
+    } catch {
+      return []; // SECRET_KEY has changed. Whoever restores such a backup is asked for its password.
+    }
+  }
+
+  rememberPassword(password) {
+    this.setSetting('other_passwords', this.secretBox.seal([password, ...this.otherPasswords().filter((other) => other !== password)]));
+  }
+
   // ---------- Jobs ----------
 
+  #job(row) {
+    const job = parse('jobs', row);
+    if (job) {
+      job.hasPassword = job.password !== null;
+      delete job.password;
+    }
+    return job;
+  }
+
   jobs() {
-    return this.sql('SELECT * FROM jobs ORDER BY name COLLATE NOCASE').all().map((row) => parse('jobs', row));
+    return this.sql('SELECT * FROM jobs ORDER BY name COLLATE NOCASE').all().map((row) => this.#job(row));
   }
 
   job(id) {
-    return parse('jobs', this.sql('SELECT * FROM jobs WHERE id = ?').get(id));
+    return this.#job(this.sql('SELECT * FROM jobs WHERE id = ?').get(id));
+  }
+
+  /** The password that only this job's new backups get, or null. */
+  jobPassword(id) {
+    const row = this.sql('SELECT password FROM jobs WHERE id = ?').get(id);
+    return row?.password ? this.secretBox.open(row.password) : null;
   }
 
   saveJob(id, job) {
+    if (job.password) this.rememberPassword(job.password); // its backups can outlive the job, and this password
     const values = [
       job.name, job.project, job.path, JSON.stringify(job.extraPaths), job.volumeMode, JSON.stringify(job.volumes),
       JSON.stringify(job.excludes), job.containers, job.format, job.sourceId ?? null, job.destinationId, job.folder, job.schedule, job.keep,
+      job.password ? this.secretBox.seal(job.password) : null,
     ];
     if (id) {
       this.sql(
         `UPDATE jobs SET name = ?, project = ?, path = ?, extra_paths = ?, volume_mode = ?, volumes = ?,
-         excludes = ?, containers = ?, format = ?, source_id = ?, destination_id = ?, folder = ?, schedule = ?, keep = ? WHERE id = ?`,
+         excludes = ?, containers = ?, format = ?, source_id = ?, destination_id = ?, folder = ?, schedule = ?, keep = ?, password = ? WHERE id = ?`,
       ).run(...values, id);
       return id;
     }
     return Number(
       this.sql(
         `INSERT INTO jobs (name, project, path, extra_paths, volume_mode, volumes, excludes, containers, format,
-         source_id, destination_id, folder, schedule, keep, uid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         source_id, destination_id, folder, schedule, keep, password, uid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(...values, randomUUID(), Date.now()).lastInsertRowid,
     );
   }

@@ -1,5 +1,6 @@
 import { go, refresh } from './app.js';
 import { backupsTable } from './backups.js';
+import { checkRepeated, passwordFields } from './encryption.js';
 import { chooseSourceFolder } from './folders.js';
 import { api, browseField, button, checkbox, choices, confirmDialog, copyText, field, fmtBytes, form, h, input, location, plural, relative, select, statusIcon, toast } from './util.js';
 
@@ -124,7 +125,7 @@ export function placePage(role, id) {
           h('dt', {}, 'Type'), h('dd', {}, TYPES[place.type]),
           h('dt', {}, place.type === 'local' ? 'Folder' : 'Address'), h('dd', { class: 'path' }, location(place)),
           h('dt', {}, 'Connection'), h('dd', {}, testResult(place)),
-          role === 'destination' && [h('dt', {}, 'Encryption'), h('dd', {}, place.config.encrypted ? 'New backups are encrypted' : 'Off')],
+          role === 'destination' && [h('dt', {}, 'Encryption'), h('dd', {}, place.config.encrypted ? 'New backups are encrypted' : users.some((job) => job.hasPassword) ? 'Only for backups with their own password' : 'Off')],
           place.fingerprint && [h('dt', {}, 'Host key'), h('dd', { class: 'path' }, place.fingerprint)],
           users.length > 0 && [h('dt', {}, 'Used by'), h('dd', {}, users.map((job, i) => [i > 0 && ', ', h('a', { href: `#/jobs/${job.id}` }, job.name)]))])),
         place.config.publicKey && !place.test?.ok && publicKey(place),
@@ -143,7 +144,7 @@ function storedBackups(state, d, backups) {
       button('Look for backups', async () => {
         const { found, added, removed, locked } = await api('POST', `destinations/${d.id}/scan`);
         const result = `Found ${plural(found, 'backup')}${added ? `, ${added} new` : ''}${removed ? `, ${removed} gone` : ''}`;
-        toast(locked ? `${result}. The newest encrypted one has another password than this destination. To restore it, choose Edit and enter that one.` : result, { error: locked });
+        toast(locked ? `${result}. The password of the newest encrypted one is not saved here, so you need it to restore that backup.` : result, { error: locked });
         await refresh();
       }, { busy: 'Looking…' })),
     backups.length
@@ -235,17 +236,11 @@ function fieldsFor(role, type, d) {
   ];
 }
 
-/** Whether the backups at a destination are encrypted. It counts for all types. */
+/** Whether the backups at a destination are encrypted, unless they have their own password. It counts for all types. */
 function encryptionFields(saved) {
-  const wasOn = saved?.hasPasswords;
   const on = checkbox('encrypted', 'yes', saved?.config.encrypted, h('strong', {}, 'Encrypt new backups with a password'),
     h('small', {}, 'Recommended for S3 and for computers of other people: otherwise whoever can read the backups can read your data, and passwords in .env files.'));
-  const password = (label, name, hint) => field(label, input(name, '', { type: 'password', autocomplete: 'new-password', placeholder: wasOn ? 'Saved – leave empty to keep it' : '' }), hint);
-  const fields = h('div', {},
-    password('Password', 'encryptionPassword', wasOn ? 'With a new password, backups that exist already keep theirs. Composure remembers it to restore them.' : 'At least 12 characters.'),
-    password('Repeat the password', 'encryptionRepeat'),
-    h('div', { class: 'alert warning' }, 'Write this password down somewhere else, for example in a password manager. If this host is lost, nobody can restore the backups without it. Composure cannot show it to you later.'),
-    h('p', { class: 'hint' }, 'Encrypted backups are always compressed archives. The names of folders and volumes, and their sizes, stay readable, so that Composure can find the backups again.'));
+  const fields = passwordFields(saved?.hasPasswords);
   const update = () => (fields.hidden = !on.querySelector('input').checked);
   on.addEventListener('change', update);
   update();
@@ -276,7 +271,7 @@ export const placeForm = (role, id = null) => ({
           submit: saved ? 'Save and test' : 'Add and test',
           cancel: saved ? `#/${role}s/${id}` : `#/${role}s`,
           save: async (data) => {
-            if (data.get('encrypted') && data.get('encryptionPassword') !== data.get('encryptionRepeat')) throw new Error('The two passwords for the encryption are different');
+            if (data.get('encrypted')) checkRepeated(data);
             const result = await api(saved ? 'PUT' : 'POST', saved ? `${role}s/${id}` : `${role}s`, Object.fromEntries(data));
             // A new key has to be allowed on the other computer first; its page says how.
             const newKey = result.config.publicKey && result.config.publicKey !== saved?.config.publicKey;
