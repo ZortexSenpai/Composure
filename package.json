@@ -1,6 +1,6 @@
 {
   "name": "composure",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Backs up Docker Compose projects and volumes to NFS, SMB or another computer over SSH, with a web UI",
   "private": true,
   "type": "module",

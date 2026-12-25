@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.0](https://github.com/ZortexSenpai/Composure/compare/v1.0.0...v1.1.0) (2026-12-25)
+
+### Features
+
+* add Traefik labels and a way to turn the login off ([23bf871](https://github.com/ZortexSenpai/Composure/commit/23bf871343200c842d5589525986259354b50e95))
+
 ## 1.0.0 (2026-12-25)
 
 ### Features
