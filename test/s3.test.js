@@ -43,11 +43,11 @@ async function serve(t, trouble = () => false) {
     const url = new URL(req.url, 'http://x');
     const key = decodeURIComponent(url.pathname).slice('/bucket/'.length);
     const query = Object.fromEntries(url.searchParams);
-    const body = Buffer.concat(await req.toArray().catch(() => []));
     const name = [req.method, key, ...Object.keys(query).filter((k) => /^(uploads|uploadId|partNumber)$/.test(k)).map((k) => (k === 'partNumber' ? `part ${query[k]}` : k))].join(' ');
-    requests.push(name);
-    const answer = (status, text = '', headers = {}) => res.writeHead(status, headers).end(text);
+    requests.push(name); // before its content, which may never arrive completely
     const count = requests.filter((r) => r === name).length;
+    const body = Buffer.concat(await req.toArray().catch(() => []));
+    const answer = (status, text = '', headers = {}) => res.writeHead(status, headers).end(text);
     if (trouble({ name, count, req, res, answer, objects, body })) return;
     if (req.method === 'POST' && 'uploads' in query) {
       uploads.set('id<1>', []);
