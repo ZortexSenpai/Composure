@@ -211,6 +211,24 @@ describe('jobs', () => {
     for (const { id } of [first, elsewhere.body]) await call('DELETE', `/api/jobs/${id}`);
   });
 
+  test('are in the calendar: what has run, and what is scheduled', async () => {
+    const { body: { id } } = await call('POST', '/api/jobs', job({ schedule: '0 3 * * *' }));
+    const add = composure.store.sql("INSERT INTO runs (job_id, name, kind, trigger, status, created_at) VALUES (?, 'x', ?, 'schedule', ?, ?)");
+    const past = new Date(2024, 1, 29, 3).getTime();
+    const failed = Number(add.run(id, 'backup', 'failed', past).lastInsertRowid);
+    add.run(id, 'restore', 'success', past); // not a backup
+    const entries = async (month) => (await call('GET', `/api/calendar?month=${month}`)).body.days.filter(({ date }) => date.startsWith(month)).flatMap((d) => d.entries);
+    assert.deepEqual((await entries('2024-02')).map((e) => [e.jobId, e.time, e.status, e.runId]), [[id, '03:00', 'failed', failed]]);
+    const planned = await entries('2098-05');
+    assert.equal(planned.length, 31);
+    assert.deepEqual([planned[0].name, planned[0].time, planned[0].status], [job().name, '03:00', null]);
+    const { body: now } = await call('GET', '/api/calendar');
+    assert.ok(now.today.startsWith(now.month));
+    assert.equal((await call('GET', '/api/calendar?month=2026-13')).status, 400);
+    await call('DELETE', `/api/jobs/${id}`);
+    assert.deepEqual(await entries('2024-02'), []);
+  });
+
   test('are checked', async () => {
     const { body: smb } = await call('POST', '/api/destinations', { type: 'smb', name: 'SMB', host: 'nas', share: 'x' });
     const bad = [

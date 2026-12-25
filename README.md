@@ -6,6 +6,8 @@ It runs as one small container without npm dependencies, and keeps its settings 
 
 ![Backups](docs/backups.png)
 
+![Calendar](docs/calendar.png)
+
 ## Features
 
 - **Finds your projects.** Every Compose project on the host is listed with its folder and volumes. Projects without a backup are shown until you set one up.
@@ -16,6 +18,7 @@ It runs as one small container without npm dependencies, and keeps its settings 
 - **Restore in the browser**, completely or just single volumes, in place or to another folder.
 - **One destination, many folders.** Set up a share or computer once, and browse its folders to choose where each project goes.
 - **Schedules and retention.** Daily, weekly, monthly or a cron expression, keeping the newest *n* backups.
+- **Calendar.** See at a glance what is scheduled when, and how past backups went.
 - **Survives the loss of the host.** Backups describe themselves: point a new installation at the destination, and it finds and restores them.
 
 ## Quick start

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, relative, sep } from 'node:path';
+import { calendar } from './calendar.js';
 import { DockerError } from './docker.js';
 import { HttpError, badRequest, conflict, notFound } from './errors.js';
 import { findProjects } from './projects.js';
@@ -205,6 +206,8 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
         active: store.activeRuns().map(showRun),
       };
     },
+
+    'GET /api/calendar': ({ params }) => calendar(store, params.get('month')),
 
     'GET /api/docker': () => showDocker(null),
     /** The folders to choose from on this Docker host. */

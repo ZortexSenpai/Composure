@@ -1,5 +1,6 @@
 import { progressText, runsTable } from './activity.js';
 import { go, refresh } from './app.js';
+import { viewSwitch } from './calendar.js';
 import { restoreDialog } from './restore.js';
 import { describeSchedule } from './schedule.js';
 import { api, button, confirmDialog, fmtBytes, fmtDate, h, location, plural, relative, statusIcon, toast } from './util.js';
@@ -64,7 +65,7 @@ export const backupsPage = () => ({
     const covered = new Set(state.jobs.filter((job) => !job.sourceId).map((job) => job.project));
     const uncovered = docker.projects.filter((p) => !covered.has(p.name));
     return [
-      h('div', { class: 'title' }, h('h1', {}, 'Backups'), state.jobs.length > 0 && h('a', { class: 'btn primary', href: '#/jobs/new' }, 'New backup')),
+      h('div', { class: 'title' }, h('h1', {}, 'Backups'), state.jobs.length > 0 && viewSwitch('list'), state.jobs.length > 0 && h('a', { class: 'btn primary', href: '#/jobs/new' }, 'New backup')),
       !docker.ok && h('div', { class: 'alert error' }, docker.error),
       state.jobs.length
         ? h('section', { class: 'card flush' }, h('ul', { class: 'rows' }, state.jobs.map((job) => jobRow(job, state))))

@@ -44,26 +44,26 @@ export function parseCron(expression) {
 }
 
 /**
- * The first run after `after`, or null if there is none (e.g. 31 February).
- * Every matching wall-clock time runs once: a time skipped by the switch to
- * summer time runs right after the gap, a repeated one runs the first time.
+ * All runs on the day that starts at `day`, in order. Every matching wall-clock time runs once: a time
+ * skipped by the switch to summer time runs right after the gap, a repeated one runs the first time.
  */
+export function runsOn(cron, day) {
+  if (!cron.months.has(day.getMonth() + 1)) return [];
+  const inDays = cron.days.has(day.getDate());
+  const inWeekdays = cron.weekdays.has(day.getDay());
+  if (cron.anyDay ? !(inDays && inWeekdays) : !(inDays || inWeekdays)) return [];
+  const times = cron.hours.flatMap((hour) =>
+    cron.minutes.map((minute) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).getTime()));
+  return [...new Set(times)].sort((a, b) => a - b).map((time) => new Date(time));
+}
+
+/** The first run after `after`, or null if there is none (e.g. 31 February). */
 export function nextRun(expression, after = new Date()) {
-  const cron = typeof expression === 'string' ? parseCron(expression) : expression;
+  const cron = parseCron(expression);
   const day = new Date(after.getFullYear(), after.getMonth(), after.getDate());
   // Leap days can be up to eight years apart (around 2100).
   for (let i = 0; i < 366 * 8 + 2; i += 1, day.setDate(day.getDate() + 1)) {
-    if (!cron.months.has(day.getMonth() + 1)) continue;
-    const inDays = cron.days.has(day.getDate());
-    const inWeekdays = cron.weekdays.has(day.getDay());
-    if (cron.anyDay ? !(inDays && inWeekdays) : !(inDays || inWeekdays)) continue;
-    let next = null;
-    for (const hour of cron.hours) {
-      for (const minute of cron.minutes) {
-        const time = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute);
-        if (time > after && (!next || time < next)) next = time;
-      }
-    }
+    const next = runsOn(cron, day).find((time) => time > after);
     if (next) return next;
   }
   return null;
