@@ -2,7 +2,7 @@
 // checks the results with Docker. Groups do not share anything, so that they can run in parallel.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -260,6 +260,49 @@ async function chooseFolders(label, destination, sh) {
   });
 }
 
+/** Backs up to an SSH server and restores from there, while the connection is reset again and again. */
+async function overFlakyConnection(format) {
+  const port = SSH_PORT + 200;
+  const proxy = spawn('node', [`${import.meta.dirname}/flaky-proxy.js`, port, SSH_PORT, 55, 30], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let resets = 0;
+  proxy.stdout.setEncoding('utf8').on('data', (text) => (resets += text.match(/^reset/gm)?.length ?? 0));
+  try {
+    const destination = await add({ type: 'ssh', name: 'Flaky', host: '127.0.0.1', port, user: 'root', folder: '/srv/flaky', auth: 'password', password: 'root-pass' });
+    await until('the proxy is ready', async () => (await api('POST', `/api/destinations/${destination.id}/test`)).ok);
+    // The project's file with 50 MB of holes must fit between two resets: nothing of it is kept.
+    inProject('head -c 190000000 /dev/urandom > /db/huge');
+    /** Ends well although the connection was lost at least three times, and shows how far it got. */
+    const survive = async (path, body) => {
+      const before = resets;
+      const { run: id } = await api('POST', path, body);
+      const progress = new Set();
+      const run = await until('the run has ended', async () => {
+        const now = await api('GET', `/api/runs/${id}`);
+        if (now.progress) progress.add(now.progress.done);
+        return now.finishedAt && now;
+      }, 150);
+      const text = run.log.map((l) => l.message).join('\n');
+      assert.equal(run.status, 'warning', `${run.error}\n${text}`);
+      assert.match(text, /The connection was lost: .*Connection reset by peer\. Continuing in \d+ seconds/);
+      assert.ok(resets - before >= 3, `${resets - before} resets`);
+      assert.ok([...progress].some((done) => done > 60e6 && done < 189e6), `progress: ${[...progress]}`);
+    };
+    const { id } = await api('POST', '/api/jobs', job(`Flaky ${format}`, destination.id, { format }));
+    const before = fingerprint();
+    await check(`a connection that keeps breaking, ${format}: back up`, () => survive(`/api/jobs/${id}/run`));
+    await check(`a connection that keeps breaking, ${format}: restore`, async () => {
+      change();
+      inProject('rm /db/huge');
+      const [backup] = await api('GET', `/api/backups?job=${id}`);
+      await survive(`/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file) });
+      assert.equal(fingerprint(), before);
+      allRunning();
+    });
+  } finally {
+    proxy.kill();
+  }
+}
+
 const connectNfs = async (name = 'NFS') => {
   const nfs = await add({ type: 'nfs', name, host: '127.0.0.1', share: `${DIR}/nfs`, folder: 'composure/backups' });
   assert.ok((await test(nfs)).free > 0);
@@ -403,6 +446,9 @@ const GROUPS = {
     await test(root);
     await backupAndRestore('SSH root', root, 'files');
   },
+
+  'ssh-flaky': () => overFlakyConnection('archive'),
+  'ssh-flaky-files': () => overFlakyConnection('files'),
 
   async vps() {
     const host = docker('inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}', VPS);

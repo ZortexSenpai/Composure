@@ -101,6 +101,10 @@ One destination serves any number of backups. Each one gets a folder of its own 
 
 Over SSH, the host key is remembered on the first connection. If it changes later, Composure refuses to connect until you tell it to forget the old one.
 
+If the connection to another computer breaks during a backup or restore, Composure connects again and continues where it stopped. It gives up only after several attempts in a row that got no further.
+
+For large folders such as photo libraries, use **plain files**: each backup then transfers only what is new. An archive is packed and sent as a whole every time. The first backup as plain files takes as long as copying everything, and the containers are stopped during that time unless you let them keep running for this one.
+
 With plain files over SSH and a user other than root, rsync stores owners and permissions in extended attributes (`--fake-super`), because only root can set them. Composure restores them correctly; when you copy such files by hand, use the same option.
 
 ## What is in a backup

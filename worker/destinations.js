@@ -3,13 +3,12 @@
 
 import { randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, statfs, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
 import { directories, mountShare, requireInside, unmount } from './mounts.js';
 import { MANIFEST, MAX_DEPTH, backupPath, folderProblem, isBackupDir, joinPath } from './names.js';
 import { report } from './report.js';
-import { rsync } from './rsync.js';
-import { retry } from './sources.js';
+import { retry, rsync } from './rsync.js';
 import { SSH_HOST, sshAccess } from './ssh.js';
 
 function parseManifest(text) {
@@ -140,6 +139,14 @@ class MountedFolder {
 // Matches what isBackupDir() accepts.
 const BACKUP_GLOB = '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]Z*';
 
+/**
+ * How to copy an archive: what has arrived stays in place, and the next attempt appends the rest.
+ * Without --append-verify, rsync would write the whole file again each time, next to the old one.
+ * No containers are stopped meanwhile, so there is time to wait for the other computer.
+ */
+const ARCHIVE = ['--append-verify'];
+const PATIENT = [5, 30, 60, 120, 300];
+
 class RemoteFolder {
   constructor(destination, root) {
     this.destination = destination;
@@ -151,7 +158,8 @@ class RemoteFolder {
   }
 
   #rsync(args, onProgress) {
-    return rsync(['--timeout=300', '-e', `ssh ${this.ssh.args.join(' ')}`, ...args], { onProgress, env: this.ssh.env });
+    // Checking what is already there can take long without a sign of life. A lost connection is noticed by ssh.
+    return rsync(['--timeout=3600', '-e', `ssh ${this.ssh.args.join(' ')}`, ...args], { onProgress, env: this.ssh.env });
   }
 
   #remote(path = '') {
@@ -197,30 +205,47 @@ class RemoteFolder {
     return join(this.outbox, dir);
   }
 
-  /** Sends the archives written to workDir(). Runs after the containers are back up. */
+  #sendOutbox(...filters) {
+    return retry(() => this.#rsync(['-rt', '--omit-dir-times', ...filters, `${this.outbox}/`, this.#remote(this.folder)]), PATIENT);
+  }
+
+  /** Sends the folders and archives in workDir(). Runs after the containers are back up. */
   async upload(onProgress) {
-    await retry(() => this.#rsync(['-rt', '--omit-dir-times', '--partial', `${this.outbox}/`, this.#remote(this.folder)], onProgress));
+    await this.#sendOutbox('--include=*/', '--exclude=*');
+    let before = 0;
+    for (const entry of await readdir(this.outbox, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const file = join(entry.parentPath, entry.name);
+      const target = this.#remote(joinPath(this.folder, relative(this.outbox, entry.parentPath)));
+      await retry(() => this.#rsync(['-t', ...ARCHIVE, file, target], (done) => onProgress?.(before + done)), PATIENT);
+      before += (await stat(file)).size;
+    }
   }
 
   async publish(path, manifest) {
     await writeFile(join(this.outbox, basename(path), MANIFEST), manifest, { mode: 0o600 });
-    await this.upload();
+    // Compares the archives once more: their times are set only after rsync has checked them.
+    await this.#sendOutbox();
   }
 
   async copyIn(source, path, args, onProgress) {
-    return this.#rsync([...args, ...this.ownerArgs, `${source}/`, this.#remote(path)], onProgress);
+    return retry(() => this.#rsync(['--partial', ...args, ...this.ownerArgs, `${source}/`, this.#remote(path)], onProgress));
   }
 
   async copyOut(path, target, args, onProgress) {
-    return retry(() => this.#rsync([...args, ...this.ownerArgs, this.#remote(path), `${target}/`], onProgress));
+    return retry(() => this.#rsync(['--partial', ...args, ...this.ownerArgs, this.#remote(path), `${target}/`], onProgress));
   }
 
   async download(path, files, onProgress) {
     const inbox = `${this.staging}/inbox`;
     await mkdir(inbox, { recursive: true, mode: 0o700 });
-    const parents = [...new Set(files.filter((f) => f.includes('/')).map((f) => `/${f.split('/')[0]}/`))];
-    const filters = [...parents, ...files.map((f) => `/${f}`)].map((f) => `--include=${f}`);
-    await retry(() => this.#rsync(['-r', '--partial', ...filters, '--exclude=*', this.#remote(path), `${inbox}/`], onProgress));
+    let before = 0;
+    for (const file of files) {
+      const parents = file.includes('/') ? [`--include=/${dirname(file)}/`] : [];
+      const filters = [...parents, `--include=/${file}`, '--exclude=*'];
+      await retry(() => this.#rsync(['-r', ...ARCHIVE, ...filters, this.#remote(path), `${inbox}/`], (done) => onProgress?.(before + done)), PATIENT);
+      before += await stat(join(inbox, file)).then((info) => info.size, () => 0); // the caller notices missing ones
+    }
     return inbox;
   }
 
@@ -236,7 +261,7 @@ class RemoteFolder {
       ]
       : [`--include=/${BACKUP_GLOB}/`, `--include=/*/${MANIFEST}`];
     try {
-      await this.#rsync(['-r', '--prune-empty-dirs', ...filters, '--exclude=*', this.#remote(folder), `${local}/`]);
+      await retry(() => this.#rsync(['-r', '--prune-empty-dirs', ...filters, '--exclude=*', this.#remote(folder), `${local}/`]));
     } catch (err) {
       if (err.missing) return []; // nothing has been backed up to this folder yet
       if (!(folder === undefined && err.onlyUnreadable)) throw err;
@@ -258,7 +283,7 @@ class RemoteFolder {
   async #removeEntry(parent, name) {
     // Syncing an empty directory with --delete removes exactly the included name: excluded files are never deleted.
     const empty = await mkdtemp(`${this.staging}/empty-`);
-    await this.#rsync(['-r', '--delete', `--include=/${name}`, `--include=/${name}/**`, '--exclude=*', `${empty}/`, this.#remote(parent)]);
+    await retry(() => this.#rsync(['-r', '--delete', `--include=/${name}`, `--include=/${name}/**`, '--exclude=*', `${empty}/`, this.#remote(parent)]));
   }
 
   async remove(folder, dir) {
