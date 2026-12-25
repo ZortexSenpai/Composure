@@ -39,7 +39,9 @@ let cookie = '';
 async function api(method, path, body) {
   const res = await fetch(BASE + path, {
     method,
-    headers: { cookie, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
+    // A new connection each time: while docker() blocks this process, it does not notice that Composure
+    // has closed one that was idle, and would use it for the next request.
+    headers: { cookie, connection: 'close', ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
     body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
   }).catch((err) => {
     throw new Error(`${method} ${path}: ${err.message} (${err.cause?.code}: ${err.cause?.message})`); // "fetch failed" alone does not help
@@ -58,7 +60,7 @@ async function until(what, condition, seconds = 60) {
   throw new Error(`Timed out waiting until ${what}`);
 }
 
-const ready = () => until('Composure is ready', () => fetch(`${BASE}/healthz`).then((r) => r.ok, () => false));
+const ready = () => until('Composure is ready', () => api('GET', '/healthz').then(() => true, () => false));
 
 function startComposure() {
   docker('run', '-d', '--name', NAME, '-p', `127.0.0.1:${PORT}:8080`, '-v', '/var/run/docker.sock:/var/run/docker.sock',
