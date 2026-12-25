@@ -1,6 +1,7 @@
 import { progressText, runsTable } from './activity.js';
 import { go, refresh } from './app.js';
 import { viewSwitch } from './calendar.js';
+import { downloadDialog } from './download.js';
 import { undelivered } from './notifications.js';
 import { restoreDialog } from './restore.js';
 import { describeSchedule } from './schedule.js';
@@ -83,8 +84,8 @@ export const backupsPage = () => ({
   },
 });
 
-/** A table of backups with buttons to restore and delete them. */
-export function backupsTable(backups, { sources }, empty) {
+/** A table of backups with buttons to restore, download and delete them. */
+export function backupsTable(backups, { sources, destinations }, empty) {
   if (!backups.length) return h('p', { class: 'empty' }, empty);
   return h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, h('th', {}, 'Date'), h('th', {}, 'Contents'), h('th', { class: 'num' }, 'Size'), h('th', {}, h('span', { class: 'sr-only' }, 'Actions')))),
@@ -95,6 +96,7 @@ export function backupsTable(backups, { sources }, empty) {
         h('td', { class: 'num nowrap' }, h('div', {}, fmtBytes(backup.bytes)), backup.encrypted && h('div', { class: 'muted small' }, 'Encrypted')),
         h('td', { class: 'actions-cell' },
           button('Restore…', () => restoreDialog(backup, sources)),
+          button('Download…', () => downloadDialog(backup, destinations.find((d) => d.id === backup.destinationId))),
           button('Delete…', () => confirmDialog({
             title: 'Delete this backup?',
             text: `The backup of "${backup.jobName}" from ${fmtDate(backup.createdAt)} will be deleted from the destination. This cannot be undone.`,

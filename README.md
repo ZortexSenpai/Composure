@@ -16,6 +16,7 @@ It runs as one small container without npm dependencies, and keeps its settings 
 - **Little downtime.** Containers stop only after the destination has been reached. For archives sent over SSH, they are running again before the upload starts. From another computer, everything is copied first while they run, and after stopping them only what has changed.
 - **Two formats.** Compressed archives (`.tar.gz`), or plain files where unchanged files are shared between backups and take no extra space.
 - **Restore in the browser**, completely or just single volumes, in place or to another folder.
+- **Download a backup** as one file. Encrypted ones are decrypted on the way.
 - **One destination, many folders.** Set up a share or computer once, and browse its folders to choose where each project goes.
 - **Schedules and retention.** Daily, weekly, monthly or a cron expression, keeping the newest *n* backups.
 - **Encryption**, if you want it: with a password per destination or per backup, in the open format of [age](https://age-encryption.org).
@@ -213,6 +214,16 @@ Encrypted archives need [age](https://github.com/FiloSottile/age#installation) f
 ```sh
 age -d project.tar.gz.age | tar -xzpf - -C /opt/stacks/nextcloud --numeric-owner
 ```
+
+## Downloading
+
+Choose **Download…** next to a backup to get it as one `.tar` file. It holds the folder of the backup as [described above](#what-is-in-a-backup): an archive for each folder and volume or, for plain files, the files themselves.
+
+- **Encrypted backups are decrypted** for the download, so keep the file safe. If Composure does not know the password, it asks for it.
+- **From SSH and S3**, the backup is first copied to Docker's storage on the host, so there must be enough free space for it. From NFS, SMB and local folders, it is sent directly.
+- **If something goes wrong** on the way, for example because an archive is damaged, the browser shows the download as failed, and Composure says why.
+
+How to unpack the archives is described [above](#restoring), under "Without Composure". Or unpack the `.tar` file as root in the folder of a destination, and choose **Look for backups** on its page: Composure can then restore it like any other backup.
 
 ## Configuration
 

@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { decrypt, encrypt } from './age.js';
 import { excludeMatcher } from './excludes.js';
 import { finished } from './process.js';
+import { formatBytes } from './report.js';
 
 // See excludeMatcher: paths are handled as latin1 strings and turned into bytes for the file system.
 const raw = (path) => Buffer.from(path, 'latin1');
@@ -22,6 +23,7 @@ const has = (command, ...args) => {
 // GNU tar in the image; bsdtar when developing on macOS.
 const GNU_TAR = has('tar', '--version').includes('GNU tar');
 const GZIP = has('pigz', '--version') ? 'pigz' : 'gzip';
+const KEEP_ALL = ['--numeric-owner', ...(GNU_TAR ? ['--sparse', '--acls', '--xattrs', '--xattrs-exclude=security.selinux'] : [])];
 
 /**
  * Writes the paths below `root` to `listFile` (NUL-separated, starting with "." for the
@@ -87,13 +89,37 @@ const lastLines = (text, n = 3) => text.trim().split('\n').slice(-n).join('; ');
 
 const TOTALS = /^Total bytes written: (\d+)/m;
 
-/** Files that change or disappear while being read are normal when containers keep running. */
-function tarWarnings({ code, stderr }) {
+const CHANGED = /file changed as we read it/;
+const CHANGED_OR_GONE = /file changed as we read it|removed before we read it|No such file or directory|shrank by|socket ignored/;
+
+/** Fails if tar did, unless all it complains about is harmless. Returns how often it did. */
+function tarWarnings({ code, stderr }, harmlessRe) {
   if (code === 0) return 0;
   const lines = stderr.split('\n').filter((line) => line && !TOTALS.test(line) && !/Exiting with failure status|previous errors/.test(line));
-  const harmless = lines.filter((line) => /file changed as we read it|removed before we read it|No such file or directory|shrank by|socket ignored/.test(line));
+  const harmless = lines.filter((line) => harmlessRe.test(line));
   if (lines.length === 0 || harmless.length < lines.length) throw new Error(`tar failed: ${lastLines(lines.filter((l) => !harmless.includes(l)).join('\n') || stderr) || `exit code ${code}`}`);
   return harmless.length;
+}
+
+function requireAll({ stderr }, read, root) {
+  const written = Number(TOTALS.exec(stderr)?.[1]);
+  // More can arrive than was counted: bsdtar leaves out the padding at the end.
+  if (!(read >= written)) throw new Error(`The archive of ${root} is incomplete: tar wrote ${written} bytes, but ${read} arrived`);
+}
+
+/** Packs whole folders below `root`, without compressing them, and returns the archive in pieces. */
+export async function* tarFolders(root, names) {
+  const tar = spawn('tar', ['-c', '-f', '-', '-C', root, '--totals', ...KEEP_ALL, '--', ...names], { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
+  const done = finished(tar, 'tar');
+  let read = 0;
+  for await (const chunk of tar.stdout) {
+    read += chunk.length;
+    yield chunk;
+  }
+  const result = await done;
+  // Deleting another backup that shares files with this one also counts as a change.
+  tarWarnings(result, CHANGED);
+  requireAll(result, read, root);
 }
 
 /** Packs the listed files below `root` into the .tar.gz file `target`, which is encrypted if there is a password. */
@@ -102,11 +128,7 @@ export async function pack({ root, listFile, target, password, onProgress }) {
   const file = await open(target, 'w', 0o600);
   const tar = spawn(
     'tar',
-    [
-      '-c', '-f', '-', '-C', root, '--totals', '--numeric-owner', '--null', '--no-recursion',
-      ...(GNU_TAR ? ['--sparse', '--acls', '--xattrs', '--xattrs-exclude=security.selinux'] : []),
-      '-T', listFile,
-    ],
+    ['-c', '-f', '-', '-C', root, '--totals', ...KEEP_ALL, '--null', '--no-recursion', '-T', listFile],
     { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   const gzip = spawn(GZIP, ['-c'], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -142,10 +164,8 @@ export async function pack({ root, listFile, target, password, onProgress }) {
     await file.close();
   }
   const result = await tarDone;
-  const changed = tarWarnings(result);
-  const written = Number(TOTALS.exec(result.stderr)?.[1]);
-  // More can arrive than was counted: bsdtar leaves out the padding at the end.
-  if (!(read >= written)) throw new Error(`The archive of ${root} is incomplete: tar wrote ${written} bytes, but ${read} arrived`);
+  const changed = tarWarnings(result, CHANGED_OR_GONE); // normal when containers keep running
+  requireAll(result, read, root);
   const gz = await gzipDone;
   if (gz.code !== 0) throw new Error(`${GZIP} failed: ${lastLines(gz.stderr)}`);
   return { bytes, sha256: hash.digest('hex'), changed };
@@ -234,6 +254,12 @@ export function distrustRecent(root, since = Date.now() - 3_600_000) {
     }
   };
   walk('');
+}
+
+/** Fails unless there is space for a copy of a backup on the Docker host. */
+export function requireSpace(folder, size) {
+  const { bavail, bsize } = statfsSync(folder);
+  if (size > bavail * bsize) throw new Error(`There is not enough free space on the Docker host for a copy of the backup: ${formatBytes(size)} needed, ${formatBytes(bavail * bsize)} available.`);
 }
 
 /** Fails unless `size` bytes fit into `root` once its current content (`current` bytes) is gone. */

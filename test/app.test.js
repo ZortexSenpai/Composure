@@ -5,8 +5,10 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { startComposure } from '../server/composure.js';
 import { loadConfig } from '../server/config.js';
+import { Cancelled } from '../server/worker.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'composure-app-'));
 const config = { host: '127.0.0.1', port: 0, dataDir, docker: { socketPath: join(dataDir, 'no.sock') }, adminPassword: '', secretKey: '', workerImage: 'x' };
@@ -500,6 +502,133 @@ describe('encryption of backups', () => {
     assert.deepEqual([status, /password is not saved here/.test(body.error)], [423, true]);
     assert.equal(store.runs().some((run) => run.backupId === backup.id), false);
     await call('DELETE', `/api/destinations/${place.id}`);
+  });
+});
+
+describe('downloads', () => {
+  const DIR = '2026-01-01T00-00-00Z-12345678';
+  let backup;
+  let place;
+  let work; // stands in for the worker
+  let aborted;
+  before(async () => {
+    const { store, runner } = composure;
+    ({ body: place } = await call('POST', '/api/destinations', { type: 'nfs', name: 'For downloads', host: 'nas', share: '/backups' }));
+    store.addBackup({ destinationId: place.id, jobId: null, folder: 'app', dir: DIR, createdAt: 1, bytes: 1,
+      manifest: { composure: 1, jobName: 'Mein "Büro"', format: 'archive', createdAt: new Date(1).toISOString(), parts: [{ kind: 'project', path: '/opt/app', file: 'project.tar.gz', files: 1, size: 1, bytes: 1 }] } });
+    [backup] = store.backups({ destinationId: place.id });
+    runner.workers.run = async (job, options) => {
+      aborted = false;
+      const cancelled = new Promise((_, reject) => options.signal.addEventListener('abort', () => (aborted = true, reject(new Cancelled()))));
+      cancelled.catch(() => {});
+      let proceed;
+      const asked = new Promise((resolve) => (proceed = async () => resolve()));
+      const wait = (promise) => Promise.race([promise, cancelled]);
+      return wait(work({ job, ...options, wait, ready: (size) => (options.onEvent({ type: 'ready', size }, { proceed }), wait(asked)) }));
+    };
+  });
+  after(() => call('DELETE', `/api/destinations/${place.id}`));
+
+  const start = async () => (await call('POST', `/api/backups/${backup.id}/download`)).body;
+  const reached = async (id, state) => {
+    for (let i = 0; i < 200; i += 1, await sleep(5)) {
+      const { body } = await call('GET', `/api/downloads/${id}`);
+      if (body.state === state) return body;
+    }
+    throw new Error(`never ${state}`);
+  };
+  const get = (id) => fetch(`${base}/api/downloads/${id}/file`, { headers: { cookie } });
+
+  test('a file is prepared, and then sent once', async () => {
+    work = async ({ job, onEvent, ready, output }) => {
+      assert.deepEqual([job.op, job.folder, job.dir, job.destination.type, job.passwords], ['download', 'app', DIR, 'nfs', []]);
+      onEvent({ type: 'progress', label: 'Copying', done: 1, total: 2 }, {});
+      await sleep(30);
+      await ready(6);
+      await output(Buffer.from('abc'));
+      await output(Buffer.from('def'));
+      return { bytes: 6 };
+    };
+    const { id, state, name } = await start();
+    assert.deepEqual([state, name], ['preparing', 'mein-buro-2026-01-01T00-00-00Z.tar']);
+    assert.deepEqual((await call('GET', `/api/downloads/${id}`)).body.progress, { label: 'Copying', done: 1, total: 2 });
+    assert.equal((await call('GET', `/api/downloads/${id}/file`)).status, 409, 'too early');
+    await reached(id, 'ready');
+    assert.equal((await call('DELETE', `/api/backups/${backup.id}`)).status, 409, 'not while it is needed');
+    assert.equal((await fetch(`${base}/api/downloads/${id}/file`)).status, 401, 'only after logging in');
+
+    const res = await get(id);
+    assert.deepEqual(['content-type', 'content-disposition', 'content-length', 'cache-control', 'x-content-type-options'].map((h) => res.headers.get(h)),
+      ['application/x-tar', 'attachment; filename="mein-buro-2026-01-01T00-00-00Z.tar"', '6', 'no-store', 'nosniff']);
+    assert.equal(await res.text(), 'abcdef');
+    await reached(id, 'done');
+    assert.equal((await get(id)).status, 409);
+    assert.equal((await get(1)).status, 404);
+    assert.equal(aborted, false);
+  });
+
+  test('what goes wrong is explained, and a file never looks complete when it is not', async () => {
+    work = async () => {
+      throw new Error('project.tar.gz is missing from the backup.');
+    };
+    assert.equal((await reached((await start()).id, 'failed')).error, 'project.tar.gz is missing from the backup.');
+    const ways = {
+      'is damaged': async ({ output }) => (await output(Buffer.from('abc')), Promise.reject(new Error('it is damaged'))),
+      'got lost': async ({ output }) => (await output(Buffer.from('abc')), { bytes: 6 }),
+    };
+    for (const [message, way] of Object.entries(ways)) {
+      for (const size of [6, null]) {
+        work = async (worker) => (await worker.ready(size), way(worker));
+        const { id } = await start();
+        await reached(id, 'ready');
+        await assert.rejects(get(id).then((res) => res.text()), /terminated|fetch failed/, `${message}, size ${size}`);
+        assert.match((await reached(id, 'failed')).error, new RegExp(message));
+      }
+    }
+  });
+
+  test('the worker is stopped when nobody wants the file any more', async () => {
+    const endless = async ({ ready, output }) => {
+      await ready(null);
+      for (;;) await output(Buffer.alloc(1 << 20));
+    };
+    work = endless;
+    const first = await start();
+    await reached(first.id, 'ready');
+    const res = await get(first.id);
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel();
+    await reached(first.id, 'cancelled');
+    assert.ok(aborted);
+
+    const second = await start();
+    assert.equal((await call('DELETE', `/api/downloads/${second.id}`)).status, 200);
+    assert.ok(aborted);
+
+    composure.runner.downloads.patience = 50;
+    const third = await start();
+    await sleep(120);
+    assert.ok(aborted, 'nobody has asked about it');
+    composure.runner.downloads.patience = 180_000;
+    assert.notEqual((await call('GET', `/api/downloads/${third.id}`)).body?.state, 'ready');
+  });
+
+  test('a password is asked for if none fits', async () => {
+    const { store } = composure;
+    const { manifest } = backup;
+    store.setSetting('other_passwords', '');
+    store.addBackup({ destinationId: place.id, jobId: null, folder: 'app', dir: DIR.replace('01-01', '01-02'), createdAt: 2, bytes: 1, manifest: { ...manifest, composure: 2, encryption: { format: 'age', check: 'x' } } });
+    const secret = store.backups({ destinationId: place.id }).find((b) => b.manifest.encryption);
+    work = async ({ job }) => ({ fits: job.passwords.includes('the right one') });
+    assert.equal((await call('POST', `/api/backups/${secret.id}/download`)).status, 423);
+    assert.equal((await call('POST', `/api/backups/${secret.id}/download`, { password: 'wrong' })).status, 423);
+    let passwords;
+    work = async ({ job }) => (job.op === 'unlock' ? { fits: true } : ((passwords = job.passwords), Promise.reject(new Error('enough'))));
+    const { status, body } = await call('POST', `/api/backups/${secret.id}/download`, { password: ' the right one ' });
+    assert.equal(status, 200);
+    await reached(body.id, 'failed');
+    assert.deepEqual(passwords, ['the right one']);
   });
 });
 

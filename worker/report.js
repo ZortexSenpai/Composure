@@ -1,9 +1,12 @@
-// The worker talks to the server through JSON lines on stdout.
+// The worker talks to the server through JSON lines on stdout, or on stderr when a file goes there.
 
-const send = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+let output = 'stdout';
+
+const send = (event) => process[output].write(`${JSON.stringify(event)}\n`);
 
 export const report = {
   send,
+  leaveStdout: () => (output = 'stderr'),
   info: (message) => send({ type: 'log', level: 'info', message }),
   warning: (message) => send({ type: 'log', level: 'warning', message }),
   /** Reports at most twice a second. */

@@ -44,6 +44,21 @@ test('splits log streams into lines, whatever the chunks look like', async () =>
   }
 });
 
+test('a file on stdout stays as it is, between the lines on stderr', async () => {
+  const frame = (stream, body) => {
+    const header = Buffer.alloc(8);
+    header[0] = stream;
+    header.writeUInt32BE(body.length, 4);
+    return Buffer.concat([header, body]);
+  };
+  const file = Buffer.from([0, 10, 255, 200, 10, 0]);
+  const all = Buffer.concat([frame(2, Buffer.from('{"type":')), frame(1, file.subarray(0, 4)), frame(2, Buffer.from('"ready"}\n')), frame(1, file.subarray(4))]);
+  const [data, lines] = [[], []];
+  for await (const part of logLines(Readable.from([all.subarray(0, 21), all.subarray(21)]), { raw: 'stdout' })) (part.data ? data : lines).push(part.data ?? part.line);
+  assert.ok(Buffer.concat(data).equals(file));
+  assert.deepEqual(lines, ['{"type":"ready"}']);
+});
+
 test('writes a valid tar archive', () => {
   for (const content of ['{"a":"ü"}', 'x'.repeat(512), 'x'.repeat(100_000)]) {
     assert.equal(execFileSync('tar', ['-xOf', '-', 'job.json'], { input: tarFile('job.json', content), encoding: 'utf8' }), content);

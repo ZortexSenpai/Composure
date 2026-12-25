@@ -63,9 +63,11 @@ export class Workers {
    * Runs one worker job and resolves to its result.
    * @param {object} job passed to worker/index.js. A local folder as its destination is mounted here.
    * @param {{mounts?: Array<{type: 'bind'|'volume', source: string, target: string}>, writable?: boolean,
-   *   onEvent?: (event: object, control: {proceed: () => Promise<void>}) => unknown, signal?: AbortSignal}} options
+   *   onEvent?: (event: object, control: {proceed: () => Promise<void>}) => unknown, signal?: AbortSignal,
+   *   output?: (chunk: Buffer) => Promise<void>}} options `output` gets the file that the worker sends to stdout
+   *   piece by piece, and the worker waits for it. Such a worker writes its events to stderr.
    */
-  async run(job, { mounts = [], writable = false, onEvent = () => {}, signal } = {}) {
+  async run(job, { mounts = [], writable = false, onEvent = () => {}, signal, output } = {}) {
     signal?.throwIfAborted();
     const mountsShare = [job.source, job.destination].some((place) => ['nfs', 'smb'].includes(place?.type));
     const bind = (Source, Target, isWritable) => ({ Type: 'bind', Source, Target, ReadOnly: !isWritable, BindOptions: { CreateMountpoint: false } });
@@ -82,7 +84,7 @@ export class Workers {
         // The host's network, so that the destination is reached exactly as from the host itself.
         NetworkMode: 'host',
         UsernsMode: 'host',
-        LogConfig: { Type: 'json-file', Config: {} },
+        LogConfig: { Type: output ? 'none' : 'json-file', Config: {} }, // Docker must not keep a copy of the file
         // Mounting a share needs these; SELinux labels would block reading other containers' files.
         CapAdd: mountsShare ? ['SYS_ADMIN', 'DAC_READ_SEARCH'] : [],
         SecurityOpt: ['label=disable', ...(mountsShare ? ['apparmor=unconfined'] : [])],
@@ -105,10 +107,11 @@ export class Workers {
     signal?.addEventListener('abort', kill, { once: true });
     try {
       await this.docker.putFile(id, '/job', 'job.json', JSON.stringify(job));
+      const attached = output && (await this.docker.attach(id));
       signal?.throwIfAborted();
       await this.docker.start(id);
       if (signal?.aborted) await kill(); // an abort while it was starting had nothing to kill yet
-      return await this.#follow(id, onEvent, signal);
+      return await this.#follow(id, { events: attached ?? this.docker.logs(id), onEvent, output, signal });
     } catch (err) {
       if (signal?.aborted) throw new Cancelled();
       throw err;
@@ -118,12 +121,17 @@ export class Workers {
     }
   }
 
-  async #follow(id, onEvent, signal) {
+  async #follow(id, { events, onEvent, output, signal }) {
     let outcome = null;
     const stderr = [];
     const proceed = () => this.docker.kill(id, 'SIGUSR2');
-    for await (const { stream, line } of this.docker.logs(id)) {
-      if (stream === 'stderr') {
+    for await (const { stream, line, data } of events) {
+      if (data) {
+        await output(data);
+        continue;
+      }
+      // With a file on stdout, stderr has both: events, and what went wrong with the program itself.
+      if (stream === 'stderr' && !(output && line.startsWith('{"type":'))) {
         if (line.trim() && stderr.push(line) > 5) stderr.shift();
         continue;
       }

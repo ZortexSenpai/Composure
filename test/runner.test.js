@@ -170,6 +170,19 @@ test('before a restore, the password of the backup has to be known', async () =>
   assert.deepEqual(store.otherPasswords(), ['the right one'], 'it is remembered');
 });
 
+test('a backup that is being downloaded is not deleted meanwhile', async () => {
+  await ended(runner.startBackup(job));
+  const [backup] = store.backups({ jobId: job.id });
+  work = (input, emit, options) => (input.op === 'download' ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Cancelled()))) : goodBackup(input, emit));
+  const { id } = runner.downloads.start(backup);
+  await assert.rejects(runner.deleteBackup(backup), { status: 409 });
+  await ended(runner.startBackup(job));
+  assert.deepEqual(workerJobs.at(-1).hold, [backup.dir]);
+  await runner.downloads.cancel(id);
+  await ended(runner.startBackup(job));
+  assert.deepEqual(workerJobs.at(-1).hold, []);
+});
+
 test('a volume that is gone is mentioned, and its last backup kept, for a week', async () => {
   const save = (daysAgo, volumes) => {
     const createdAt = Date.now() - daysAgo * 86_400_000;
