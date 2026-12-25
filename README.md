@@ -42,6 +42,15 @@ Composure needs only the Docker socket and a volume for its data. You do not hav
 > [!IMPORTANT]
 > Access to the Docker socket means full control over the host, so whoever can log in to Composure has that too. Set the password right after the first start (or with `ADMIN_PASSWORD`), and do not expose the port to the internet without HTTPS and further protection.
 
+### Behind a reverse proxy
+
+[`docker-compose.yml`](docker-compose.yml) contains labels for Traefik, commented out. Remove the `#` in front of the labels and both `networks`, set your domain and the names your Traefik uses, and remove `ports`, so that nobody can get around the proxy.
+
+If the proxy already has a login, such as Authelia, Authentik or basic auth, you can turn off the one of Composure with `DISABLE_AUTH: "true"`.
+
+> [!CAUTION]
+> With `DISABLE_AUTH`, whoever can reach Composure controls the Docker host, without any password. Use it only if the proxy asks for a login on this domain, and do not publish the port: otherwise every device in your network has access, and so may websites that someone opens there (DNS rebinding). Containers in the same Docker network always get around the proxy.
+
 ### Versions and updates
 
 Images are published for `linux/amd64` and `linux/arm64` with every [release](https://github.com/ZortexSenpai/Composure/releases). Use `latest`, a major version (`1`), a minor version (`1.4`) or an exact version (`1.4.2`). To update:
@@ -141,6 +150,7 @@ Everything else is set in the web UI. Each variable can also be read from a file
 |---|---|---|
 | `TZ` | `UTC` | Time zone for schedules. |
 | `ADMIN_PASSWORD` | – | Password for the web UI. Without it, you choose one on first use. Also the way back in if you forget the password. |
+| `DISABLE_AUTH` | `false` | `true` turns the login off. Only [behind a reverse proxy](#behind-a-reverse-proxy) with a login of its own. A password that was set before counts again when you remove it. |
 | `SECRET_KEY` | – | Encrypts the saved credentials. Without it, a key is generated in `/data/secret.key`. |
 | `PORT`, `HOST` | `8080`, `0.0.0.0` | Listening port and address. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Another socket, or `tcp://host:port` for a socket proxy. |

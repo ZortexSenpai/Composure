@@ -27,7 +27,7 @@ export async function startComposure(config) {
   const hosts = new Hosts({ store, docker });
   const runner = new Runner({ store, hosts, workers, version });
   const scheduler = new Scheduler({ store, runner });
-  const auth = await Auth.create({ store, adminPassword: config.adminPassword });
+  const auth = await Auth.create({ store, adminPassword: config.adminPassword, disabled: config.disableAuth });
   const handler = createApp({ store, hosts, runner, scheduler, auth, version, publicDir: fileURLToPath(new URL('../public', import.meta.url)) });
 
   const server = createServer((req, res) => {

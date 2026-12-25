@@ -312,28 +312,53 @@ describe('jobs', () => {
   });
 });
 
+/** Runs an action against another Composure, with its own settings and data. */
+async function session(settings, action) {
+  const c = await startComposure({ ...config, ...settings });
+  const saved = [base, cookie];
+  [base, cookie] = [`http://127.0.0.1:${c.server.address().port}`, ''];
+  try {
+    await action(c);
+  } finally {
+    [base, cookie] = saved;
+    await c.stop();
+  }
+}
+
+test('DISABLE_AUTH lets everyone in, but nobody choose a password for later', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'composure-app-'));
+  await session({ dataDir: dir, disableAuth: true }, async () => {
+    assert.deepEqual((await call('GET', '/api/session')).body, { setup: false, authenticated: true });
+    const state = await call('GET', '/api/state');
+    assert.equal(state.status, 200);
+    assert.equal(state.body.authDisabled, true);
+    assert.equal((await call('POST', '/api/jobs', {}, { 'content-type': 'text/plain' })).status, 415, 'other sites still cannot trigger changes');
+    for (const path of ['setup', 'login', 'password']) assert.equal((await call('POST', `/api/${path}`, { password: 'correct horse' })).status, 409);
+  });
+  await session({ dataDir: dir }, async () => {
+    assert.deepEqual((await call('GET', '/api/session')).body, { setup: true, authenticated: false });
+    assert.equal((await call('GET', '/api/state')).status, 401);
+    assert.equal((await call('POST', '/api/setup', { password: 'correct horse' })).status, 200);
+  });
+  await session({ dataDir: dir, disableAuth: true }, async () => assert.equal((await call('GET', '/api/state')).status, 200));
+  await session({ dataDir: dir }, async () => {
+    assert.equal((await call('GET', '/api/state')).status, 401);
+    assert.equal((await login('correct horse')).status, 200, 'the password from before still counts');
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('ADMIN_PASSWORD replaces a forgotten password, and a new SECRET_KEY asks for credentials again', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'composure-app-'));
   const smb = { type: 'smb', name: 'NAS', host: 'nas', share: 'x', user: 'me', password: 'secret' };
-  const session = async (settings, action) => {
-    const c = await startComposure({ ...config, dataDir: dir, ...settings });
-    const saved = [base, cookie];
-    [base, cookie] = [`http://127.0.0.1:${c.server.address().port}`, ''];
-    try {
-      await action(c);
-    } finally {
-      [base, cookie] = saved;
-      await c.stop();
-    }
-  };
   let id;
   let oldCookie;
-  await session({ secretKey: 'one' }, async () => {
+  await session({ dataDir: dir, secretKey: 'one' }, async () => {
     cookie = (await call('POST', '/api/setup', { password: 'forgotten' })).set.split(';')[0];
     oldCookie = cookie;
     id = (await call('POST', '/api/destinations', smb)).body.id;
   });
-  await session({ secretKey: 'two', adminPassword: 'from the environment' }, async ({ store }) => {
+  await session({ dataDir: dir, secretKey: 'two', adminPassword: 'from the environment' }, async ({ store }) => {
     cookie = oldCookie;
     assert.equal((await call('GET', '/api/state')).status, 401, 'old sessions have ended');
     assert.equal((await login('forgotten')).status, 401);
@@ -351,4 +376,9 @@ test('settings come from the environment', () => {
   assert.throws(() => loadConfig({ DOCKER_HOST: 'ssh://x' }), /not supported/);
   assert.throws(() => loadConfig({ PORT: 'x' }), /PORT/);
   assert.throws(() => loadConfig({ ADMIN_PASSWORD: 'short' }), /at least 8/);
+  assert.equal(loadConfig({}).disableAuth, false);
+  assert.equal(loadConfig({ DISABLE_AUTH: 'false' }).disableAuth, false);
+  assert.equal(loadConfig({ DISABLE_AUTH: 'true' }).disableAuth, true);
+  assert.throws(() => loadConfig({ DISABLE_AUTH: 'yes' }), /true or false/);
+  assert.throws(() => loadConfig({ DISABLE_AUTH: 'true', ADMIN_PASSWORD: 'long enough' }), /contradict/);
 });

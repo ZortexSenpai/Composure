@@ -11,6 +11,7 @@ try {
   process.exit(1);
 }
 console.log(`Composure ${composure.version} listening on http://${config.host}:${config.port}`);
+if (config.disableAuth) console.warn('The login is turned off (DISABLE_AUTH): whoever can reach this address controls the Docker host');
 composure.recovered.then(
   () => console.log('Connected to Docker'),
   (err) => {
