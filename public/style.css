@@ -155,6 +155,38 @@ a.row-title:hover { text-decoration: underline; }
 @keyframes spin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
 
+/* ---------- Calendar ---------- */
+
+.switch { display: flex; padding: 2px; border: 1px solid var(--border-input); border-radius: 8px; }
+.switch a { display: flex; align-items: center; height: 28px; padding: 0 11px; border-radius: 6px; color: var(--text-2); font-weight: 500; text-decoration: none; }
+.switch a:hover { color: var(--text); }
+.switch a[aria-current] { background: var(--accent-soft); color: var(--text); }
+
+.month { margin-bottom: 10px; }
+.month h2 { font-size: 17px; }
+.weekdays, .days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.weekdays span { padding: 8px 10px 6px; font-size: 12px; font-weight: 500; color: var(--text-2); }
+.day { position: relative; display: flex; flex-direction: column; gap: 2px; min-height: 104px; padding: 6px; border-top: 1px solid var(--border); border-left: 1px solid var(--border); }
+.day:nth-child(7n + 1) { border-left: 0; }
+.day.other { background: var(--surface-2); }
+.day:nth-last-child(7) { border-bottom-left-radius: 11px; }
+.day:last-child { border-bottom-right-radius: 11px; }
+.day.other .number { color: var(--text-2); }
+.day .number { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 4px; border-radius: 11px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.day .long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.day.today .number { background: var(--accent); color: var(--accent-contrast); font-weight: 650; }
+.entry { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 1px 5px; border-radius: 5px; font-size: 12px; line-height: 18px; color: var(--text); text-decoration: none; }
+.entry:hover { background: var(--hover); }
+.entry.planned { background: var(--accent-soft); }
+.entry.planned:hover { background: linear-gradient(var(--hover), var(--hover)), var(--accent-soft); }
+.entry .status, .entry .spinner, .more .status { width: 13px; height: 13px; margin: 0; }
+.entry .time, .entry .count { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.entry .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.day .more { display: flex; align-items: center; gap: 5px; padding: 1px 5px; font-size: 12px; }
+.day-list { display: grid; gap: 4px; margin: 12px 0; max-height: 60vh; overflow-y: auto; }
+.day-list .entry { padding: 6px 8px; font-size: 14px; }
+.nothing { display: none; padding: 14px 16px; color: var(--text-2); }
+
 /* ---------- Tables ---------- */
 
 .table-wrap { overflow-x: auto; margin: 0 -20px; padding: 0 20px; }
@@ -289,6 +321,16 @@ details[open] > summary { margin-bottom: 12px; }
   .facts dd { margin-bottom: 10px; }
   .choices.across { grid-template-columns: 1fr; }
   .steps li { flex-wrap: wrap; }
+
+  /* The month becomes a list of the days on which something happens. */
+  .weekdays, .day.free, .day.other, .day .number { display: none; }
+  .days { display: block; }
+  .day { min-height: 0; gap: 4px; padding: 12px 16px; border-left: 0; }
+  .day:not(.other, .free) { border-radius: 0; }
+  .day .long { position: static; width: auto; height: auto; clip: auto; font-weight: 600; }
+  .day.today .long { color: var(--accent); }
+  .entry, .day .more { padding: 5px 8px; font-size: 14px; }
+  .calendar:not(:has(.day:not(.other) .entry)) .nothing { display: block; }
 
   /* Tables become lists: the first cells side by side, long ones on lines of their own. */
   thead { display: none; }

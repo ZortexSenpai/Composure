@@ -187,6 +187,11 @@ export class Store {
     return rows.map((row) => parse('runs', row));
   }
 
+  /** The backups that were started, or due, in a period. */
+  backupRunsBetween(from, to) {
+    return this.sql("SELECT * FROM runs WHERE kind = 'backup' AND created_at >= ? AND created_at < ? ORDER BY id").all(from, to).map((row) => parse('runs', row));
+  }
+
   activeRuns() {
     return this.sql("SELECT * FROM runs WHERE status IN ('queued', 'running') ORDER BY id").all().map((row) => parse('runs', row));
   }

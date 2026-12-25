@@ -2,6 +2,7 @@
 
 import { activityPage, runPage } from './activity.js';
 import { backupsPage, jobPage } from './backups.js';
+import { calendarPage } from './calendar.js';
 import { jobForm } from './job-form.js';
 import { placeForm, placePage, placesPage } from './places.js';
 import { loginPage, settingsPage } from './settings.js';
@@ -11,6 +12,7 @@ import { api, h } from './util.js';
 // something changed; forms are drawn once, so that nobody loses what they typed.
 const ROUTES = [
   [/^$/, backupsPage],
+  [/^calendar(?:\/(\d{4}-\d{2}))?$/, calendarPage],
   [/^jobs\/new(?:\?(.*))?$/, (query) => {
     const params = new URLSearchParams(query);
     return jobForm({ project: params.get('project'), sourceId: Number(params.get('source')) || null });
