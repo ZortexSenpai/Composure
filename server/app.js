@@ -268,7 +268,7 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
     'PUT /api/jobs/:id': ({ id, body }) => {
       const existing = job(id);
       if (runner.isBusy({ jobId: id })) throw conflict('Wait until the current run of this backup has ended');
-      const input = jobInput(body, { destinations: store.destinations(), sources: store.sources(), jobs: store.jobs(), existing });
+      const input = jobInput(body, { destinations: store.destinations(), sources: store.sources(), jobs: store.jobs(), existing, password: readable(() => store.jobPassword(id)) });
       unique('backup', () => store.saveJob(id, input));
       scheduler.refresh();
       return job(id);
@@ -294,9 +294,11 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
       if (!jobId && !destinationId) throw badRequest('Expected job or destination');
       return store.backups({ jobId, destinationId }).map(showBackup);
     },
-    'POST /api/backups/:id/restore': ({ id, body }) => {
+    'POST /api/backups/:id/restore': async ({ id, body }) => {
       const target = backup(id);
-      return { run: runner.startRestore(target, restoreInput({ sourceId: origin(target), ...body }, target, { sources: store.sources(), destinations: store.destinations() })) };
+      const input = restoreInput({ sourceId: origin(target), ...body }, target, { sources: store.sources(), destinations: store.destinations() });
+      await runner.unlock(target, typeof body.password === 'string' ? body.password.normalize('NFC').trim() : '');
+      return { run: runner.startRestore(target, input) };
     },
     'DELETE /api/backups/:id': ({ id }) => runner.deleteBackup(backup(id)),
   };

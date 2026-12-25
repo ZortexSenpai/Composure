@@ -455,6 +455,52 @@ describe('encryption of backups', () => {
     assert.match((await call('PUT', `/api/jobs/${job.id}`, files)).body.error, /encrypts its backups, which is not possible with plain files/);
     await call('DELETE', `/api/jobs/${job.id}`);
   });
+
+  test('a backup can have its own password, which is never sent back, and remembered for its earlier backups', async () => {
+    const { store } = composure;
+    const { body: plain } = await call('POST', '/api/destinations', { ...nfs, name: 'Not encrypted' });
+    const fields = { name: 'Own', path: '/opt/own', volumeMode: 'selected', containers: 'keep', format: 'archive', destinationId: plain.id, keep: 1 };
+    const refused = async (more, problem) => {
+      const { status, body } = await call('POST', '/api/jobs', { ...fields, ...more });
+      assert.equal(status, 400);
+      assert.match(body.error, problem);
+    };
+    await refused({ encryption: 'own' }, /Enter a password/);
+    await refused({ encryption: 'own', encryptionPassword: 'too short' }, /at least 12/);
+    await refused({ encryption: 'own', encryptionPassword: 'only for this one', format: 'files' }, /Plain files cannot be encrypted/);
+    await refused({ encryption: 'other' }, /Encryption/);
+
+    const { body: job } = await call('POST', '/api/jobs', { ...fields, encryption: 'own', encryptionPassword: 'only for this one' });
+    assert.equal(job.hasPassword, true);
+    assert.ok(!JSON.stringify([job, (await call('GET', '/api/state')).body]).includes('only for'));
+    assert.ok(!JSON.stringify(store.sql('SELECT * FROM jobs').all()).includes('only for'));
+    assert.deepEqual(passwords(plain.id), [], 'the destination does not get it');
+
+    const save = async (more) => (await call('PUT', `/api/jobs/${job.id}`, { ...fields, ...more })).body.hasPassword;
+    assert.equal(await save({ encryption: 'own', encryptionPassword: '' }), true);
+    assert.equal(await save({}), true, 'a request that does not mention it changes nothing');
+    assert.equal(store.jobPassword(job.id), 'only for this one');
+    await save({ encryption: 'own', encryptionPassword: 'another one for it' });
+    assert.equal(await save({ encryption: 'destination', encryptionPassword: 'does not matter' }), false);
+    assert.equal(store.jobPassword(job.id), null);
+    await call('DELETE', `/api/jobs/${job.id}`);
+    assert.deepEqual(store.otherPasswords(), ['another one for it', 'only for this one']);
+    await call('DELETE', `/api/destinations/${plain.id}`);
+  });
+
+  test('restoring asks for a password that is not known', async () => {
+    const { store } = composure;
+    const { body: place } = await call('POST', '/api/destinations', { ...nfs, name: 'From another host' });
+    store.setSetting('other_passwords', '');
+    const part = { kind: 'project', path: '/opt/app', file: 'project.tar.gz.age', files: 1, size: 1, bytes: 1 };
+    store.addBackup({ destinationId: place.id, jobId: null, folder: 'app', dir: '2026-01-01T00-00-00Z-12345678', createdAt: 1, bytes: 1,
+      manifest: { composure: 2, jobName: 'App', format: 'archive', createdAt: new Date(1).toISOString(), encryption: { format: 'age', check: 'x' }, parts: [part] } });
+    const [backup] = store.backups({ destinationId: place.id });
+    const { status, body } = await call('POST', `/api/backups/${backup.id}/restore`, { files: [part.file], sourceId: null });
+    assert.deepEqual([status, /password is not saved here/.test(body.error)], [423, true]);
+    assert.equal(store.runs().some((run) => run.backupId === backup.id), false);
+    await call('DELETE', `/api/destinations/${place.id}`);
+  });
 });
 
 describe('notifications', () => {

@@ -18,7 +18,7 @@ It runs as one small container without npm dependencies, and keeps its settings 
 - **Restore in the browser**, completely or just single volumes, in place or to another folder.
 - **One destination, many folders.** Set up a share or computer once, and browse its folders to choose where each project goes.
 - **Schedules and retention.** Daily, weekly, monthly or a cron expression, keeping the newest *n* backups.
-- **Encryption**, if you want it: with a password per destination, in the open format of [age](https://age-encryption.org).
+- **Encryption**, if you want it: with a password per destination or per backup, in the open format of [age](https://age-encryption.org).
 - **Notifications** when a backup fails, through ntfy, Discord, Telegram, email or a webhook.
 - **Calendar.** See at a glance what is scheduled when, and how past backups went.
 - **Survives the loss of the host.** Backups describe themselves: point a new installation at the destination, and it finds and restores them.
@@ -136,15 +136,17 @@ The bucket must exist already. The access key has to list the bucket, and to rea
 
 ### Encryption
 
-Each destination has an option to encrypt its new backups with a password. Composure encrypts the archives before they leave the Docker host, in the format of [age](https://age-encryption.org) (scrypt and ChaCha20-Poly1305).
+Each destination has an option to encrypt its new backups with a password. A single backup can also have its own password, for example if other people may open the rest: choose **Own password** in its form. This works with destinations that do not encrypt, too.
+
+Composure encrypts the archives before they leave the Docker host, in the format of [age](https://age-encryption.org) (scrypt and ChaCha20-Poly1305).
 
 > [!WARNING]
 > Keep the password outside of this host too, for example in a password manager. Without it, nobody can restore the backups, and Composure cannot show it to you.
 
 - Encryption works only with archives, not with plain files.
 - The project folder, volumes and more folders are encrypted. `manifest.json` is not, so that Composure can find the backups again: names, paths, sizes and dates stay readable.
-- Backups that exist already stay as they are when you turn encryption on or off, or change the password. Composure remembers earlier passwords of a destination to restore them.
-- On a new host, add the destination with the password that was used. If there were several, enter one after the other; each time you save, the earlier ones are kept.
+- Backups that exist already stay as they are when you turn encryption on or off, or change the password. Composure remembers earlier passwords to restore them, also after you delete a backup job that had its own.
+- If Composure does not know the password of a backup, for example on a new host, it asks for it when you restore, and remembers it.
 
 ## Notifications
 
@@ -193,7 +195,7 @@ A backup goes back to where it was made. With **Restore to**, it can also go to 
 
 ![Restore](docs/restore.png)
 
-**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. It searches up to six folders deep, and skips system folders such as `#recycle` and `.snapshots`. For encrypted backups, enter their password when you add the destination. After restoring a project, start it with `docker compose up -d` in its folder.
+**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. It searches up to six folders deep, and skips system folders such as `#recycle` and `.snapshots`. For encrypted backups, it asks for the password when you restore. After restoring a project, start it with `docker compose up -d` in its folder.
 
 **Without Composure**, archives are ordinary tar files. In the folder of the backup, run as root:
 

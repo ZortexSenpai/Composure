@@ -97,7 +97,7 @@ async function fetchParts(job, computer, folders, { first = null, previous = [] 
 async function backup(job, destination, source) {
   const path = backupPath(job.folder, job.dir);
   const archive = job.format === 'archive';
-  const password = job.manifest.encryption ? job.destination.passwords[0] : null;
+  const { password } = job;
   if (job.manifest.encryption && !password) throw new Error('There is no password to encrypt the backup with');
   const computer = job.source?.type === 'ssh' ? source : null;
   // Plain files go straight to where they stay, so that only changes have to be transferred.
@@ -200,10 +200,8 @@ async function prune(job, destination) {
 async function restore(job, destination, source) {
   const path = backupPath(job.folder, job.dir);
   const computer = job.source?.type === 'ssh' ? source : null;
-  const password = job.encryption ? await findPassword(job.destination.passwords, job.encryption.check) : null;
-  if (job.encryption && !password) {
-    throw new Error(`This backup is encrypted, and ${job.destination.passwords.length ? 'none of the passwords saved for' : 'there is no password saved for'} "${job.destination.name}" ${job.destination.passwords.length ? 'fits' : 'yet'}. Edit the destination and enter the password that was used at that time. Nothing was changed.`);
-  }
+  const password = job.encryption ? await findPassword(job.passwords, job.encryption.check) : null;
+  if (job.encryption && !password) throw new Error('This backup is encrypted, and none of the saved passwords fits. Nothing was changed.');
   const parts = [];
   for (const part of job.parts) {
     parts.push({ ...part, target: computer ? part.to : source ? await source.folder(part.to) : ROOT + part.root });
@@ -257,7 +255,7 @@ async function restore(job, destination, source) {
   return {};
 }
 
-/** Looks for backups everywhere at the destination. "locked" says that none of its passwords fits the newest encrypted one. */
+/** Looks for backups everywhere at the destination. "locked" says that no saved password fits the newest encrypted one. */
 async function scan(job, destination) {
   const found = await destination.manifests();
   // The search does not follow symlinks, so look into the folders of known backups that it did not find.
@@ -275,7 +273,7 @@ async function scan(job, destination) {
   const newest = [...backups.values()].filter((b) => b.manifest.encryption).sort((a, b) => (a.manifest.createdAt < b.manifest.createdAt ? -1 : 1)).at(-1);
   return {
     backups: [...backups.values()],
-    locked: Boolean(newest) && !(await findPassword(job.destination.passwords, newest.manifest.encryption.check)),
+    locked: Boolean(newest) && !(await findPassword(job.passwords, newest.manifest.encryption.check)),
   };
 }
 
@@ -302,6 +300,7 @@ const OPERATIONS = {
   test: async (_, destination, source) => (destination ?? source).test(),
   scan,
   browse,
+  unlock: async ({ passwords, check }) => ({ fits: (await findPassword(passwords, check)) !== null }),
   delete: async (job, destination) => {
     for (const dir of job.dirs) await destination.remove(job.folder, dir);
     return {};

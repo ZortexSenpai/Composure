@@ -39,7 +39,9 @@ let cookie = '';
 async function api(method, path, body) {
   const res = await fetch(BASE + path, {
     method,
-    headers: { cookie, ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
+    // A new connection each time: while docker() blocks this process, it does not notice that Composure
+    // has closed one that was idle, and would use it for the next request.
+    headers: { cookie, connection: 'close', ...(method === 'GET' ? {} : { 'content-type': 'application/json' }) },
     body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
   }).catch((err) => {
     throw new Error(`${method} ${path}: ${err.message} (${err.cause?.code}: ${err.cause?.message})`); // "fetch failed" alone does not help
@@ -58,7 +60,7 @@ async function until(what, condition, seconds = 60) {
   throw new Error(`Timed out waiting until ${what}`);
 }
 
-const ready = () => until('Composure is ready', () => fetch(`${BASE}/healthz`).then((r) => r.ok, () => false));
+const ready = () => until('Composure is ready', () => api('GET', '/healthz').then(() => true, () => false));
 
 function startComposure() {
   docker('run', '-d', '--name', NAME, '-p', `127.0.0.1:${PORT}:8080`, '-v', '/var/run/docker.sock:/var/run/docker.sock',
@@ -693,22 +695,39 @@ const GROUPS = {
       assert.deepEqual(await scan(), { found: 1, added: 1, removed: 0, locked: true });
       const [backup] = await api('GET', `/api/backups?destination=${other.id}`);
       assert.equal(backup.encrypted, true);
-      const restore = async () => finish((await api('POST', `/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file) })).run);
+      const restore = (password) => api('POST', `/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file), password });
       change();
       const [changed, running] = [fingerprint(), startedAt()];
-      assert.match((await restore()).error, /encrypted, and there is no password saved for "New installation"/);
-      const save = (password) => api('PUT', `/api/destinations/${other.id}`, { ...login, name: other.name, encrypted: 'yes', encryptionPassword: password });
-      await save('not the right one');
-      assert.match((await restore()).error, /none of the passwords saved for "New installation" fits.*Nothing was changed/);
+      await assert.rejects(restore(), /password is not saved here/);
+      await api('PUT', `/api/destinations/${other.id}`, { ...login, name: other.name, encrypted: 'yes', encryptionPassword: 'for its new backups' });
+      await assert.rejects(restore(), /password is not saved here/);
+      await assert.rejects(restore('not the right one'), /not the password of this backup/);
       assert.deepEqual([fingerprint(), startedAt()], [changed, running]);
 
-      await save(encryptionPassword);
-      await save('a new password for later');
-      assert.equal((await scan()).locked, false);
-      const run = await restore();
-      assert.equal(run.status, 'success', run.text);
+      await succeed((await restore(encryptionPassword)).run);
       assert.equal(fingerprint(), before);
       allRunning();
+      assert.equal((await scan()).locked, false, 'the password is remembered');
+      change();
+      await succeed((await restore()).run);
+      assert.equal(fingerprint(), before);
+    });
+
+    await check('own password: only the backups of this job have it, also after the job is gone', async () => {
+      mkdirSync(`${DIR}/local`);
+      const place = await add({ type: 'local', name: 'Local', path: `${DIR}/local` });
+      const own = 'only for this backup';
+      const { id } = await api('POST', '/api/jobs', { ...job('Own password', place.id), encryption: 'own', encryptionPassword: own });
+      const { id: open } = await api('POST', '/api/jobs', job('Without password', place.id));
+      const before = fingerprint();
+      await Promise.all([id, open].map(async (one) => succeed((await api('POST', `/api/jobs/${one}/run`)).run)));
+      const files = (folder) => sudo('find', `${DIR}/local/${folder}`, '-name', 'project*', '-printf', '%f\n');
+      assert.deepEqual([files('own-password'), files('without-password')], ['project.tar.gz.age', 'project.tar.gz']);
+      const [backup] = await api('GET', `/api/backups?job=${id}`);
+      await api('DELETE', `/api/jobs/${id}`);
+      change();
+      await succeed((await api('POST', `/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file) })).run);
+      assert.equal(fingerprint(), before);
     });
   },
 

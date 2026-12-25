@@ -8,7 +8,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { EXTENSION as ENCRYPTED } from '../worker/age.js';
 import { dirName, slug } from '../worker/names.js';
-import { conflict, notFound } from './errors.js';
+import { conflict, needsPassword, notFound } from './errors.js';
 import { affectedContainers, containerName, dependencies, findProjects, startOrder, volumePath } from './projects.js';
 import { Cancelled } from './worker.js';
 
@@ -222,7 +222,12 @@ export class Runner {
   }
 
   #destination(id) {
-    return { ...this.#access(this.store.destination(id)), passwords: this.store.destinationPasswords(id) };
+    return this.#access(this.store.destination(id));
+  }
+
+  /** The passwords that a backup at a destination may have. */
+  #passwords(destinationId) {
+    return [...new Set([...this.store.destinationPasswords(destinationId), ...this.store.otherPasswords()])];
   }
 
   #source(id) {
@@ -260,7 +265,8 @@ export class Runner {
     const [containers, volumes, info] = this.#needsDocker(job)
       ? await this.hosts.use(job.sourceId, (docker) => Promise.all([docker.containers(), docker.volumes(), docker.info()]))
       : [[], [], null];
-    const encrypted = Boolean(destination.config.encrypted);
+    const password = this.store.jobPassword(job.id) ?? (destination.config.encrypted ? this.store.destinationPasswords(destination.id)[0] : null);
+    const encrypted = job.hasPassword || Boolean(destination.config.encrypted);
     const { parts, mounts, hold } = this.#backupParts(job, source, containers, volumes, log, encrypted);
     const created = new Date();
     const dir = dirName(created, job.uid);
@@ -287,6 +293,7 @@ export class Runner {
         uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, hold, parts,
         leftovers: leftovers.map((l) => ({ folder: l.folder, dir: l.dir })),
         previousDir: previous?.dir ?? null,
+        password,
         manifest: {
           composure: encrypted ? 2 : 1,
           version: this.version,
@@ -430,6 +437,7 @@ export class Runner {
         source,
         destination: this.#destination(backup.destinationId),
         folder: backup.folder, dir: backup.dir, format: manifest.format, encryption: manifest.encryption,
+        passwords: manifest.encryption ? this.#passwords(backup.destinationId) : [],
         parts: chosen.map(({ file, bytes, size, files: count, sha256, kind, name, path: target, to = target }, i) => ({
           file, bytes, size, files: count, sha256,
           ...(source ? { to } : { root: `src/${i}` }),
@@ -563,7 +571,7 @@ export class Runner {
 
   async scanDestination(id) {
     const folders = [...new Set(this.store.backups({ destinationId: id }).map((b) => b.folder))];
-    const { backups, locked } = await this.#work({ op: 'scan', destination: this.#destination(id), folders });
+    const { backups, locked } = await this.#work({ op: 'scan', destination: this.#destination(id), folders, passwords: this.#passwords(id) });
     return { ...this.store.syncBackups(id, backups), locked };
   }
 
@@ -576,6 +584,15 @@ export class Runner {
   browseSource(id, folder) {
     if (id) return this.#work({ op: 'browse', source: this.#source(id), folder });
     return this.#work({ op: 'browse', source: { type: 'host' }, folder }, { mounts: [{ type: 'bind', source: '/', target: 'host' }] });
+  }
+
+  /** Makes sure that the password of a backup is known: a saved one, or the one entered, which is then saved too. */
+  async unlock({ destinationId, manifest: { encryption } }, entered) {
+    if (!encryption) return;
+    const passwords = entered ? [entered] : this.#passwords(destinationId);
+    const { fits } = passwords.length ? await this.#work({ op: 'unlock', passwords, check: encryption.check }) : { fits: false };
+    if (!fits) throw needsPassword(entered ? 'This is not the password of this backup' : 'This backup is encrypted, and its password is not saved here. Enter it to restore the backup.');
+    if (entered) this.store.rememberPassword(entered);
   }
 
   async deleteBackup(backup) {

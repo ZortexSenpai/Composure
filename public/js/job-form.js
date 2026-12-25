@@ -1,4 +1,5 @@
 import { go } from './app.js';
+import { checkRepeated, passwordFields } from './encryption.js';
 import { chooseDestinationFolder, chooseSourceFolder } from './folders.js';
 import { WEEKDAY_OPTIONS, buildSchedule, parseSchedule } from './schedule.js';
 import { api, browseField, checkbox, choices, field, form, h, input, location, select, toast } from './util.js';
@@ -109,6 +110,19 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
     let ownFolder = Boolean(saved);
     const cleanFolder = () => folder.value.trim().split(/[\\/]+/).filter(Boolean).join('/');
     const chosenDestination = () => state.destinations.find((d) => d.id === Number(destination.value));
+    const encryption = choices('Encryption', 'encryption', job.hasPassword ? 'own' : 'destination', [
+      ['destination', 'Same as the destination', ' '],
+      ['own', 'Own password', 'Only this backup uses it, for example if other people may open the others.'],
+    ]);
+    const ownPassword = passwordFields(job.hasPassword);
+    const drawEncryption = () => {
+      const { name: at, config } = chosenDestination();
+      encryption.querySelector('small').textContent = config.encrypted ? `"${at}" encrypts new backups.` : `"${at}" does not encrypt backups.`;
+      ownPassword.hidden = encryption.querySelector(':checked').value !== 'own';
+    };
+    encryption.addEventListener('change', drawEncryption);
+    destination.addEventListener('change', drawEncryption);
+    drawEncryption();
     const drawTarget = () => {
       target.textContent = location(chosenDestination(), cleanFolder());
       moved.hidden = !saved?.backups || (cleanFolder() === saved.folder && chosenDestination().id === saved.destinationId);
@@ -222,6 +236,7 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
           cancel: saved ? `#/jobs/${id}` : '#/',
           save: async (data) => {
             const value = Object.fromEntries(data);
+            if (value.encryption === 'own') checkRepeated(data);
             const share = isShare();
             const result = await api(saved ? 'PUT' : 'POST', saved ? `jobs/${id}` : 'jobs', {
               name: value.name,
@@ -236,6 +251,8 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
               format: value.format,
               destinationId: Number(value.destinationId),
               folder: value.folder,
+              encryption: value.encryption,
+              encryptionPassword: value.encryptionPassword,
               schedule: buildSchedule(value),
               keep: Number(value.keep || 0),
             });
@@ -264,6 +281,8 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
           field('Destination', destination),
           folderField,
           moved,
+          encryption,
+          ownPassword,
           scheduleFields(job.schedule),
           field('Backups to keep', input('keep', String(job.keep), { type: 'number', min: 0, class: 'short' }), 'Older ones are deleted after each successful backup. 0 keeps all.')),
       ),

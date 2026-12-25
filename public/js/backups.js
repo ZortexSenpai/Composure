@@ -138,7 +138,7 @@ export const jobPage = (id) => ({
         row('Volumes', job.volumeMode === 'project' ? `All volumes of ${job.project}` : job.volumes.join(', ') || 'None'),
         job.excludes.length > 0 && row('Excluded', h('span', { class: 'path' }, job.excludes.join(', '))),
         source?.type !== 'nfs' && source?.type !== 'smb' && row('Containers', { stop: 'Stopped during the backup', pause: 'Paused during the backup', keep: 'Keep running' }[job.containers]),
-        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'files' ? 'plain files' : destination.config.encrypted ? 'encrypted archives' : 'compressed archives'}`),
+        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'files' ? 'plain files' : job.hasPassword ? 'encrypted archives with their own password' : destination.config.encrypted ? 'encrypted archives' : 'compressed archives'}`),
         row('Stored in', h('span', { class: 'path' }, location(destination, job.folder))),
         row('Schedule', describeSchedule(job.schedule), job.next && h('span', { class: 'muted' }, ` – next ${fmtDate(job.next)}`)),
         row('Keep', job.keep ? `The newest ${plural(job.keep, 'backup')}` : 'All backups'))),

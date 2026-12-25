@@ -20,6 +20,10 @@ export function restoreDialog(backup, sources) {
   const chosenSource = () => sources.find((s) => String(s.id) === target.value) ?? null;
   const path = project && input('path', project.path, { class: 'path' });
   const containers = h('span', {});
+  // Only shown when it turns out that no saved password fits.
+  const password = input('password', '', { type: 'password', autocomplete: 'off' });
+  const passwordField = field('Password of this backup', password, 'It was set in Composure when the backup was made. It is saved for the next time.');
+  passwordField.hidden = true;
   const update = () => {
     const isShare = chosenSource() && chosenSource().type !== 'ssh';
     containers.textContent = isShare
@@ -45,6 +49,13 @@ export function restoreDialog(backup, sources) {
             files: data.getAll('files'),
             path: data.get('path') || null,
             sourceId: Number(target.value) || null,
+            password: password.value,
+          }).catch((err) => {
+            if (err.status === 423) {
+              passwordField.hidden = false;
+              password.focus();
+            }
+            throw err;
           });
           close();
           go(`runs/${run}`);
@@ -57,6 +68,7 @@ export function restoreDialog(backup, sources) {
         () => chooseSourceFolder(chosenSource(), { folder: path.value, choose: (chosen) => (path.value = chosen) })),
       h('div', { class: 'alert warning' },
         'Everything in the selected folders and volumes is deleted and replaced with the backup. Files that this backup excludes stay as they are. ', containers),
+      passwordField,
     );
     const submit = el.querySelector('[type=submit]');
     submit.classList.replace('primary', 'danger');

@@ -145,18 +145,24 @@ function s3Input(input, old, savedSecrets) {
 
 const MIN_PASSWORD = 12;
 
-/**
- * Whether new backups are encrypted, and the passwords. Earlier ones are kept, also after turning
- * encryption off: the backups made with them can still be restored.
- */
-function encryptionInput(input, saved) {
-  if (!input.encrypted) return { encrypted: undefined, passwords: saved };
+/** The password that new backups get: the one entered, or else the one saved so far. */
+function encryptionPassword(input, saved) {
   const password = typeof input.encryptionPassword === 'string' ? input.encryptionPassword.normalize('NFC') : '';
-  if (!password && !saved.length) throw badRequest('Enter a password for the encryption');
-  if (!password) return { encrypted: true, passwords: saved };
+  if (!password && !saved) throw badRequest('Enter a password for the encryption');
+  if (!password) return saved;
   if ([...password].length < MIN_PASSWORD) throw badRequest(`The password for the encryption must have at least ${MIN_PASSWORD} characters`);
   if (password.length > 1000 || CONTROL.test(password)) throw badRequest('The password for the encryption is too long or contains invalid characters');
   if (password !== password.trim()) throw badRequest('The password for the encryption must not begin or end with a space');
+  return password;
+}
+
+/**
+ * Whether a destination encrypts new backups, and the passwords. Earlier ones are kept, also after
+ * turning encryption off: the backups made with them can still be restored.
+ */
+function encryptionInput(input, saved) {
+  if (!input.encrypted) return { encrypted: undefined, passwords: saved };
+  const password = encryptionPassword(input, saved[0]);
   return { encrypted: true, passwords: [password, ...saved.filter((other) => other !== password)] };
 }
 
@@ -271,8 +277,8 @@ export function destinationFolder(value) {
 
 const sameFolder = (a, b) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 
-/** Checks a backup form. `existing` is what is stored so far, and `jobs` are all jobs. */
-export function jobInput(input, { destinations, sources, jobs, existing = null }) {
+/** Checks a backup form. `existing` and its own `password` are what is stored so far, and `jobs` are all jobs. */
+export function jobInput(input, { destinations, sources, jobs, existing = null, password }) {
   const sourceId = Number(input.sourceId) || null;
   const source = sources.find((s) => s.id === sourceId);
   if (sourceId && !source) throw badRequest('Choose a source');
@@ -292,6 +298,8 @@ export function jobInput(input, { destinations, sources, jobs, existing = null }
     keep: Number(input.keep),
   };
   job.folder = input.folder === undefined ? (existing?.folder ?? slug(job.name)) : destinationFolder(input.folder);
+  const encryption = choice(input.encryption ?? (existing?.hasPassword ? 'own' : 'destination'), 'Encryption', ['destination', 'own']);
+  job.password = encryption === 'own' ? encryptionPassword(input, password) : null;
   if (job.volumeMode === 'project') {
     if (!job.project) throw badRequest('All volumes of a project can only be chosen when the backup belongs to a Compose project');
     job.volumes = [];
@@ -323,6 +331,9 @@ export function jobInput(input, { destinations, sources, jobs, existing = null }
   }
   if (job.format === 'files' && destination.type === 's3') {
     throw badRequest('S3 buckets cannot store Linux owners, permissions and links. Use the archive format, which keeps them.');
+  }
+  if (job.format === 'files' && job.password) {
+    throw badRequest('Plain files cannot be encrypted, so this backup cannot have its own password. Use the archive format instead.');
   }
   if (job.format === 'files' && destination.config.encrypted) {
     throw badRequest(`"${destination.name}" encrypts its backups, which is not possible with plain files. Use the archive format, or another destination.`);
