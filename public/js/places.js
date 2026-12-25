@@ -13,12 +13,12 @@ const TEXTS = {
   },
   destination: {
     title: 'Destinations',
-    intro: 'Add the NFS or SMB share, the computer with SSH, or the folder on this host that should hold your backups.',
+    intro: 'Add the NFS or SMB share, the computer with SSH, the S3 bucket, or the folder on this host that should hold your backups.',
     remove: 'Composure forgets this destination and its credentials. The backups stored there are not deleted.',
   },
 };
 
-const TYPES = { nfs: 'NFS share', smb: 'SMB share', ssh: 'Another computer (SSH)', local: 'Folder on this Docker host' };
+const TYPES = { nfs: 'NFS share', smb: 'SMB share', ssh: 'Another computer (SSH)', s3: 'S3 bucket', local: 'Folder on this Docker host' };
 
 async function test(role, place) {
   const result = await api('POST', `${role}s/${place.id}/test`);
@@ -158,7 +158,7 @@ const VERSION_OPTIONS = {
 function fieldsFor(role, type, d) {
   const c = d?.config ?? {};
   const isSource = role === 'source';
-  const password = (label) => field(label, input('password', '', { type: 'password', autocomplete: 'new-password', placeholder: d?.hasSecrets && c.auth !== 'key' ? 'Saved – leave empty to keep it' : '' }),
+  const password = (label, name = 'password') => field(label, input(name, '', { type: 'password', autocomplete: 'new-password', placeholder: d?.hasSecrets && c.auth !== 'key' ? 'Saved – leave empty to keep it' : '' }),
     'Stored encrypted, and never shown again.');
   const advanced = h('details', { open: Boolean(c.version || c.options) }, h('summary', {}, 'Advanced'),
     field('Protocol version', select('version', c.version ?? '', VERSION_OPTIONS[type] ?? [])),
@@ -188,6 +188,20 @@ function fieldsFor(role, type, d) {
       password('Password'),
       field('Domain', input('domain', c.domain), 'Optional, only for Windows domains.'),
       advanced,
+    ];
+  }
+
+  if (type === 's3') {
+    return [
+      field('Endpoint', input('endpoint', c.endpoint, { class: 'path', placeholder: 'https://s3.example.com' }), 'The address of the S3 server, from your provider. Leave empty for Amazon S3.'),
+      field('Bucket', input('bucket', c.bucket, { placeholder: 'my-backups' }), 'It must exist already.'),
+      field('Folder', input('folder', c.folder, { class: 'path' }), 'Optional: a folder inside the bucket. Each backup gets its own folder in there.'),
+      field('Access key', input('accessKey', c.accessKey, { class: 'path' }), 'Also called access key ID.'),
+      password('Secret key', 'secretKey'),
+      h('p', { class: 'hint' }, 'Backups are not encrypted: whoever can read the bucket can read your data, and passwords in .env files.'),
+      h('details', { open: Boolean(c.region || c.addressing) }, h('summary', {}, 'Advanced'),
+        field('Region', input('region', c.region, { placeholder: 'Automatic' }), 'Only needed if the test complains about it.'),
+        field('Address of the bucket', select('addressing', c.addressing ?? '', [['', 'Automatic'], ['path', 'In the path: s3.example.com/my-backups'], ['host', 'In the host name: my-backups.s3.example.com']]))),
     ];
   }
 
@@ -231,7 +245,7 @@ export const placeForm = (role, id = null) => ({
     const shares = [['nfs', 'NFS share', 'For a NAS or Linux server'], ['smb', 'SMB share', 'For a NAS or Windows']];
     const type = !saved && choices('Type', 'type', role === 'source' ? 'ssh' : 'nfs', role === 'source'
       ? [ssh, ...shares]
-      : [...shares, ssh, ['local', 'Folder on this host', 'For backups of other computers, or on another disk']]);
+      : [...shares, ssh, ['s3', 'S3 bucket', 'Amazon S3, Backblaze B2, MinIO and others'], ['local', 'Folder on this host', 'For backups of other computers, or on another disk']]);
     if (type) {
       type.classList.add('across');
       type.addEventListener('change', () => drawFields(type.querySelector(':checked').value));

@@ -1,5 +1,6 @@
 // Where backups go. NFS and SMB shares are mounted, like folders of the Docker host; other computers
-// are reached with rsync over SSH, using nothing but rsync so that restricted accounts work too.
+// are reached with rsync over SSH, using nothing but rsync so that restricted accounts work too. S3 is
+// used through its API, see s3.js.
 
 import { randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
@@ -9,33 +10,42 @@ import { directories, mountShare, requireInside, unmount } from './mounts.js';
 import { MANIFEST, MAX_DEPTH, backupPath, folderProblem, isBackupDir, joinPath } from './names.js';
 import { report } from './report.js';
 import { retry, rsync } from './rsync.js';
+import { S3 } from './s3.js';
 import { SSH_HOST, sshAccess } from './ssh.js';
 
 function parseManifest(text) {
   try {
     const manifest = JSON.parse(text);
-    return manifest.composure === 1 ? manifest : null;
+    return manifest?.composure === 1 ? manifest : null;
   } catch {
     return null; // not one of ours, or damaged: leave it alone
   }
 }
 
-/** Reads the manifests of the backups in one folder below a local directory, or without `only` in all of them. */
-async function readManifests(root, only) {
+/** How readManifests() looks around below a local directory. */
+const localFiles = (root) => ({
+  folders: (folder) => directories(join(root, folder)),
+  read: (path) => readFile(join(root, path), 'utf8').catch((err) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }),
+});
+
+/**
+ * Reads the manifests of the backups in one folder, or without `only` in all of them. `folders` lists the
+ * names in a folder, and `read` returns a file's content; both return null for what does not exist.
+ */
+async function readManifests({ folders, read }, only) {
   const found = [];
   const visit = async (folder, depth) => {
-    const names = await directories(join(root, folder)).catch((err) => {
+    const names = await folders(folder).catch((err) => {
       // The share may hold other things too, not all of them readable.
       if (only === undefined && (err.code === 'EACCES' || err.code === 'EPERM')) return null;
       throw err;
     });
     await Promise.all((names ?? []).map(async (name) => {
       if (isBackupDir(name)) {
-        const text = await readFile(join(root, folder, name, MANIFEST), 'utf8').catch((err) => {
-          if (err.code === 'ENOENT') return '';
-          throw err;
-        });
-        const manifest = parseManifest(text);
+        const manifest = parseManifest(await read(joinPath(folder, name, MANIFEST)));
         if (manifest) found.push({ folder, dir: name, manifest });
       } else if (only === undefined && depth < MAX_DEPTH && !folderProblem(name)) {
         await visit(joinPath(folder, name), depth + 1);
@@ -45,6 +55,16 @@ async function readManifests(root, only) {
   await visit(only ?? '', 0);
   return found;
 }
+
+/** A local place for the archives of a new backup, until they are sent. Returns the folder that stands for `dir`. */
+async function makeOutbox(outbox, dir, subfolders) {
+  for (const sub of ['', ...subfolders]) await mkdir(join(outbox, dir, sub), { recursive: true, mode: 0o700 });
+  return join(outbox, dir);
+}
+
+/** The files in an outbox, as paths relative to it. */
+const filesIn = async (outbox) =>
+  (await readdir(outbox, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => join(relative(outbox, entry.parentPath), entry.name));
 
 // ---------- NFS, SMB and folders of the Docker host ----------
 
@@ -106,7 +126,7 @@ class MountedFolder {
 
   /** The backups in one folder, or without it in all of them. */
   manifests(folder) {
-    return readManifests(this.base, folder);
+    return readManifests(localFiles(this.base), folder);
   }
 
   /** The names of the folders in a folder, or null if it does not exist. */
@@ -201,8 +221,7 @@ class RemoteFolder {
     if (folder) await this.#makeFolder(folder, await mkdtemp(`${this.staging}/empty-`));
     this.folder = folder;
     this.outbox = `${this.staging}/outbox`;
-    for (const sub of ['', ...subfolders]) await mkdir(join(this.outbox, dir, sub), { recursive: true, mode: 0o700 });
-    return join(this.outbox, dir);
+    return makeOutbox(this.outbox, dir, subfolders);
   }
 
   #sendOutbox(...filters) {
@@ -213,10 +232,9 @@ class RemoteFolder {
   async upload(onProgress) {
     await this.#sendOutbox('--include=*/', '--exclude=*');
     let before = 0;
-    for (const entry of await readdir(this.outbox, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const file = join(entry.parentPath, entry.name);
-      const target = this.#remote(joinPath(this.folder, relative(this.outbox, entry.parentPath)));
+    for (const path of await filesIn(this.outbox)) {
+      const file = join(this.outbox, path);
+      const target = this.#remote(joinPath(this.folder, dirname(path)));
       await retry(() => this.#rsync(['-t', ...ARCHIVE, file, target], (done) => onProgress?.(before + done)), PATIENT);
       before += (await stat(file)).size;
     }
@@ -266,7 +284,7 @@ class RemoteFolder {
       if (err.missing) return []; // nothing has been backed up to this folder yet
       if (!(folder === undefined && err.onlyUnreadable)) throw err;
     }
-    return readManifests(target, folder);
+    return readManifests(localFiles(target), folder);
   }
 
   async folders(folder) {
@@ -313,8 +331,109 @@ class RemoteFolder {
   }
 }
 
+// ---------- S3 ----------
+
+/** Holds only archives: objects have no owners, permissions or links. Folders are just the names of the objects in them. */
+class Bucket {
+  constructor({ config, secrets }, root) {
+    this.staging = `${root}staging`;
+    this.base = config.folder;
+    this.s3 = new S3(config, secrets);
+  }
+
+  #key(path) {
+    return joinPath(this.base, path);
+  }
+
+  /** What the names of all objects in a folder start with. */
+  #prefix(folder) {
+    const key = this.#key(folder);
+    return key && `${key}/`;
+  }
+
+  async open() {
+    await this.s3.check(this.#prefix(''));
+  }
+
+  async close() {
+    this.s3.close();
+  }
+
+  local() {
+    return null;
+  }
+
+  async workDir(folder, dir, subfolders) {
+    this.folder = folder;
+    this.outbox = `${this.staging}/outbox`;
+    return makeOutbox(this.outbox, dir, subfolders);
+  }
+
+  /** Sends the archives in workDir(). Runs after the containers are back up. */
+  async upload(onProgress) {
+    let before = 0;
+    for (const path of await filesIn(this.outbox)) {
+      const file = join(this.outbox, path);
+      await this.s3.upload(file, this.#key(joinPath(this.folder, path)), (done) => onProgress?.(before + done));
+      before += (await stat(file)).size;
+    }
+  }
+
+  async publish(path, manifest) {
+    await this.s3.put(this.#key(`${path}/${MANIFEST}`), manifest, { patient: true });
+  }
+
+  async download(path, files, onProgress) {
+    const inbox = `${this.staging}/inbox`;
+    let before = 0;
+    for (const file of files) {
+      const target = join(inbox, file);
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      await this.s3.download(this.#key(`${path}/${file}`), target, (done) => onProgress?.(before + done)).catch(async (err) => {
+        if (err.code !== 'NoSuchKey') throw err;
+        await rm(target); // the caller notices
+      });
+      before += await stat(target).then((info) => info.size, () => 0);
+    }
+    return inbox;
+  }
+
+  manifests(folder) {
+    return readManifests({ folders: (name) => this.folders(name), read: (path) => this.s3.get(this.#key(path)) }, folder);
+  }
+
+  folders(folder) {
+    return this.s3.folders(this.#prefix(folder));
+  }
+
+  async remove(folder, dir) {
+    const prefix = this.#prefix(backupPath(folder, dir));
+    await this.s3.abortUploads(prefix).catch(() => {}); // not every server or access key can do this
+    // The manifest goes last. If something fails before, the backup is still known, and deleted the next time.
+    const keys = await this.s3.keys(prefix);
+    keys.sort((a, b) => Number(a === prefix + MANIFEST) - Number(b === prefix + MANIFEST));
+    for (const key of keys) await this.s3.delete(key);
+  }
+
+  async test() {
+    const name = `.composure-test-${randomBytes(6).toString('hex')}`;
+    try {
+      await this.s3.put(this.#key(name), name);
+      if ((await this.s3.get(this.#key(name))) !== name) throw new Error('a test file came back with different content');
+    } catch (err) {
+      throw new Error(`Connected, but cannot write and read there: ${err.message}`);
+    }
+    await this.s3.delete(this.#key(name)).catch((err) => {
+      throw new Error(`Connected, but cannot delete there, so old backups would never be removed: ${err.message}`);
+    });
+    return {};
+  }
+}
+
+const KINDS = { ssh: RemoteFolder, s3: Bucket };
+
 export const openDestination = async (destination, root) => {
-  const target = destination.type === 'ssh' ? new RemoteFolder(destination, root) : new MountedFolder(destination, root);
+  const target = new (KINDS[destination.type] ?? MountedFolder)(destination, root);
   await target.open();
   return target;
 };

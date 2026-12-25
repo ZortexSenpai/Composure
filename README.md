@@ -1,6 +1,6 @@
 # Composure
 
-Backs up Docker Compose projects: the folder with the Compose file, and the Docker volumes. The projects can be on the same host, on another computer such as a VPS, or on a share. Backups go to an NFS or SMB share, to another computer with rsync over SSH, or to a local folder, and everything is managed in a web UI.
+Backs up Docker Compose projects: the folder with the Compose file, and the Docker volumes. The projects can be on the same host, on another computer such as a VPS, or on a share. Backups go to an NFS or SMB share, to another computer with rsync over SSH, to an S3 bucket, or to a local folder, and everything is managed in a web UI.
 
 It runs as one small container without npm dependencies, and keeps its settings in SQLite.
 
@@ -96,6 +96,7 @@ Volumes that Docker itself mounts from elsewhere, such as NFS volumes, cannot be
 | **NFS** | An export that the Docker host may mount. For plain files, export it with `no_root_squash` so that file owners can be kept. | Archives, plain files |
 | **SMB** | A share and a user who may write to it. | Archives |
 | **SSH** | `rsync` and an SSH server on the other computer. Log in with a key that Composure generates, a key of your own, or a password. | Archives, plain files |
+| **S3** | A bucket at Amazon S3, or at any provider or server with the same API, such as Backblaze B2, Cloudflare R2, Wasabi, Hetzner, MinIO or Garage; and an access key for it. | Archives |
 | **Folder on this host** | An existing folder. It is not created automatically: if its disk is not mounted, the backup fails instead of filling the system disk. A copy on the same disk as the original does not survive that disk. | Archives, plain files |
 
 NFS and SMB are mounted with the kernel of the Docker host. Any normal Linux host and Unraid can do that; Docker in rootless mode cannot.
@@ -109,6 +110,27 @@ If the connection to another computer breaks during a backup or restore, Composu
 For large folders such as photo libraries, use **plain files**: each backup then transfers only what is new. An archive is packed and sent as a whole every time. The first backup as plain files takes as long as copying everything, and the containers are stopped during that time unless you let them keep running for this one.
 
 With plain files over SSH and a user other than root, rsync stores owners and permissions in extended attributes (`--fake-super`), because only root can set them. Composure restores them correctly; when you copy such files by hand, use the same option.
+
+### S3
+
+Enter the endpoint as your provider shows it, for example `https://s3.us-west-004.backblazeb2.com`, or nothing for Amazon S3. For a server in your own network without a certificate, start it with `http://`; one with a self-signed certificate is refused. The region is found out automatically in most cases.
+
+The bucket must exist already. The access key has to list the bucket, and to read, write and delete objects. At Amazon, this policy is enough:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads"], "Resource": "arn:aws:s3:::my-backups" },
+    { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"], "Resource": "arn:aws:s3:::my-backups/*" }
+  ]
+}
+```
+
+- **Backups are not encrypted by Composure.** Your provider can read them, including passwords in `.env` files.
+- Each backup is uploaded as a whole and takes its full size in the bucket, so the space and the costs grow with the number of backups you keep. For large folders such as photo libraries, plain files on another kind of destination are usually the better choice.
+- If the connection breaks, only the parts of 8 MB that were on their way are sent again.
+- If the bucket keeps old versions of objects, deleted backups go on taking up space there. Add a lifecycle rule that removes old versions, and also one for incomplete multipart uploads: Composure deletes those itself, but cannot if it never gets to run again.
 
 ## What is in a backup
 
@@ -126,7 +148,7 @@ With plain files over SSH and a user other than root, rsync stores owners and pe
 
 Bind mounts inside the project folder are part of it. Bind mounts elsewhere on the host, such as `/mnt/user/appdata`, are not: the form points them out, and you can add them.
 
-Backups contain everything in the project folder, including `.env` files with passwords. Over NFS and SSH they are readable only by the user who wrote them; on SMB, the permissions of the share apply. They are **not encrypted**.
+Backups contain everything in the project folder, including `.env` files with passwords. Over NFS and SSH they are readable only by the user who wrote them; on SMB and S3, the permissions of the share or bucket apply. They are **not encrypted**.
 
 ## Restoring
 
@@ -171,7 +193,7 @@ Good to know:
 - Backups run one after another, never at the same time.
 - Backups that were due while Composure was not running are skipped, so that starting it never stops containers unexpectedly.
 - If Composure is stopped or killed during a backup, it starts the stopped containers again, at the latest when it is back.
-- Archives for SSH destinations are first written to Docker's storage on the host, so there must be enough free space for one compressed backup.
+- Archives for SSH and S3 destinations are first written to Docker's storage on the host, so there must be enough free space for one compressed backup.
 - Archives of data from another computer need space there for an uncompressed copy too, and all data is transferred every time. Plain files on NFS or in a local folder need neither: only what has changed since the last backup is transferred.
 
 ## Development
@@ -180,7 +202,7 @@ Node.js 24 or newer; there is nothing to install.
 
 ```sh
 npm test                # unit tests, without Docker
-npm run test:e2e        # real containers and NFS, SMB and SSH servers; Linux with nfs-kernel-server
+npm run test:e2e        # real containers and NFS, SMB, SSH and S3 servers; Linux with nfs-kernel-server
 npm run dev             # http://localhost:8080, restarts on changes
 ```
 

@@ -52,7 +52,7 @@ function firstSteps(state) {
       active && h('a', { class: 'btn primary', href }, label));
   const hasDestination = state.destinations.length > 0;
   return h('section', { class: 'card' }, h('ol', { class: 'steps' },
-    step('1', 'Add a destination', 'An NFS or SMB share, another computer reached over SSH, or a folder on this host.', '#/destinations/new', 'Add destination', !hasDestination),
+    step('1', 'Add a destination', 'An NFS or SMB share, another computer reached over SSH, an S3 bucket, or a folder on this host.', '#/destinations/new', 'Add destination', !hasDestination),
     step('2', 'Set up a backup', 'Choose a Compose project, and when to back it up.', '#/jobs/new', 'New backup', hasDestination)),
     h('p', { class: 'muted' }, 'Is the project on another computer, such as a VPS? ', h('a', { href: '#/sources/new' }, 'Add it as a source'), '.'));
 }
