@@ -3,8 +3,9 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const GROUP = process.argv[2];
@@ -102,15 +103,17 @@ volumes:
   db:
 `;
 
-const inProject = (script) => demoDocker('run', '--rm', '--cap-add', 'SETFCAP', '-v', `${DEMO}_db:/db`, '-v', `${PROJECT}:/project`, 'composure-e2e-servers', 'sh', '-euc', script);
+const withData = (db, project) => ['run', '--rm', '--cap-add', 'SETFCAP', '-v', `${db}:/db`, '-v', `${project}:/project`, 'composure-e2e-servers', 'sh', '-euc'];
+const inProject = (script) => demoDocker(...withData(`${DEMO}_db`, PROJECT), script);
 
 /** Everything a restore must bring back: names, types, modes, owners, times, links, attributes and content. */
-const fingerprint = () => inProject(`
+const FINGERPRINT = `
   for d in /db /project; do cd $d
     find . -path ./media -prune -o -printf '%P|%y|%m|%U:%G|%s|%T@|%l|%n\\n' | LC_ALL=C sort | sed -E '/\\|d\\|/s/\\|[0-9]+\\|([0-9.]+)\\|\\|[0-9]+$/|\\1/'
     find . -path ./media -prune -o -type f -exec sha256sum {} + | LC_ALL=C sort
     getfattr -h -P -R -d -m - . || true; getfacl -P -R -n . | grep user:1234 || true
-  done`);
+  done`;
+const fingerprint = () => inProject(FINGERPRINT);
 
 const ATTRIBUTES = `setfattr -n user.note -v hello /db/caps; setfattr -n security.capability -v 0sAQAAAgAEAAAAAAAAAAAAAAAAAAA= /db/caps
     setfacl -m u:1234:r /db/changes`;
@@ -129,7 +132,7 @@ function createProject() {
 break"
     truncate -s 50M /db/sparse; mkfifo /db/fifo; touch -d '2001-02-03 04:05:06' /db/old
     cp /bin/busybox /db/caps; ${ATTRIBUTES}
-    echo config > "/project/config/with space/file"; echo big > /project/media/film; echo dep > /project/node_modules/x/y`);
+    echo config > "/project/config/with space/file"; echo big > /project/media/film; echo big > /project/disk.iso; echo dep > /project/node_modules/x/y`);
 }
 
 const change = () => inProject(`
@@ -140,9 +143,53 @@ const startedAt = () => demoDocker('inspect', '-f', '{{.State.Running}} {{.State
 const allRunning = () => assert.match(startedAt(), /^true .*\ntrue /);
 
 const job = (name, destinationId, extra = {}) => ({
-  name, destinationId, project: DEMO, path: PROJECT, volumeMode: 'project', excludes: ['media', 'node_modules'],
+  name, destinationId, project: DEMO, path: PROJECT, volumeMode: 'project', excludes: ['media', 'node_modules', '*.iso'],
   containers: 'stop', format: 'archive', keep: 2, schedule: '', ...extra,
 });
+
+// ---------- Downloads ----------
+
+let downloads = 0;
+
+/** Starts a download, and resolves to its ID once the file is ready. */
+async function prepareDownload(backup, body) {
+  const { id } = await api('POST', `/api/backups/${backup.id}/download`, body);
+  const { error } = await until('the download is ready', async () => {
+    const now = await api('GET', `/api/downloads/${id}`);
+    return now.state !== 'preparing' && now;
+  }, 120);
+  assert.equal(error, null);
+  return id;
+}
+
+const fetchFile = (id, options) => fetch(`${BASE}/api/downloads/${id}/file`, { headers: { cookie, connection: 'close' }, ...options });
+
+/** Downloads a backup like a browser, and unpacks it as root. Returns the folder of the backup in it. */
+async function download(backup, body) {
+  const id = await prepareDownload(backup, body);
+  const target = `${DIR}/download-${(downloads += 1)}`;
+  mkdirSync(target);
+  const res = await fetchFile(id);
+  assert.match(res.headers.get('content-disposition'), /^attachment; filename="[a-z0-9-]+-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ\.tar"$/);
+  await pipeline(res.body, createWriteStream(`${target}.tar`));
+  if (backup.format === 'archive') assert.equal(statSync(`${target}.tar`).size, Number(res.headers.get('content-length')));
+  await until('the download is done', async () => (await api('GET', `/api/downloads/${id}`)).state === 'done');
+  sudo('tar', '-xpf', `${target}.tar`, '-C', target, '--numeric-owner', '--acls', '--xattrs', '--xattrs-include=*');
+  sudo('rm', `${target}.tar`);
+  return `${target}/${backup.dir}`;
+}
+
+/** The same as fingerprint(), but of a downloaded backup. */
+function fingerprintOf(folder, { format }) {
+  let [db, project] = [`${folder}/volumes/${DEMO}_db`, `${folder}/project`];
+  if (format === 'archive') {
+    for (const path of [db, project]) sudo('sh', '-euc', `mkdir "${path}"; tar -xzpf "${path}.tar.gz" -C "${path}" --numeric-owner --acls --xattrs --xattrs-include='*'`);
+  }
+  return docker(...withData(db, project), FINGERPRINT);
+}
+
+/** Excluded files, and the folders they are in, are only in the project. */
+const withoutExcluded = (text) => text.split('\n').filter((line) => !/node_modules|disk\.iso/.test(line)).join('\n');
 
 // ---------- Tests ----------
 
@@ -164,6 +211,7 @@ async function backupAndRestore(label, destination, format, sourceId = null) {
     assert.equal(backups.length, 2);
     const oldest = backups[1];
     assert.deepEqual(oldest.parts.map((p) => p.kind), ['project', 'volume']);
+    assert.equal(fingerprintOf(await download(oldest), oldest), withoutExcluded(before));
     const restored = await succeed((await api('POST', `/api/backups/${oldest.id}/restore`, { sourceId, files: oldest.parts.map((p) => p.file) })).run);
     assert.match(restored.text, new RegExp(`Started ${DEMO}-db-1 and ${DEMO}-web-1`));
     assert.equal(fingerprint(), before);
@@ -305,6 +353,12 @@ async function overFlakyConnection(format, place = { type: 'ssh', host: '127.0.0
       assert.equal(fingerprint(), before);
       allRunning();
     });
+    await check(`a connection that keeps breaking, ${format}: download`, async () => {
+      const [backup] = await api('GET', `/api/backups?job=${id}`);
+      const count = resets;
+      assert.equal(fingerprintOf(await download(backup), backup), withoutExcluded(before));
+      assert.ok(resets - count >= 3, `${resets - count} resets`);
+    });
     await more?.(id);
   } finally {
     proxy.kill();
@@ -436,7 +490,7 @@ const GROUPS = {
       const [latest] = (await api('GET', `/api/backups?destination=${destination.id}`)).filter((b) => b.folder === 'ssh-archive');
       await succeed((await api('POST', `/api/backups/${latest.id}/restore`, { files: latest.parts.map((p) => p.file) })).run);
       inProject('mkdir -p /project/media /project/node_modules; rmdir /project/media /project/node_modules');
-      const strip = (text) => text.split('\n').filter((line) => !/^media|node_modules|^\|d\|/.test(line)).join('\n');
+      const strip = (text) => withoutExcluded(text).split('\n').filter((line) => !/^media|^\|d\|/.test(line)).join('\n');
       assert.equal(strip(fingerprint()), strip(before));
       const output = execFileSync('sh', ['-c', `docker compose -p ${DEMO} --project-directory ${PROJECT} up -d --wait 2>&1`], { encoding: 'utf8' });
       assert.doesNotMatch(output, /was not created by Docker Compose|already exists but/);
@@ -611,7 +665,7 @@ const GROUPS = {
       const copy = `${DIR}/copy`;
       await succeed((await api('POST', `/api/backups/${latest.id}/restore`, { sourceId: null, files: latest.parts.map((p) => p.file), path: copy })).run);
       assert.equal(startedAt(), before, 'nothing happened on the VPS');
-      const sums = 'cd /db && find . -type f -exec sha256sum {} + | sort; cd /project && find . -path ./media -prune -o -path ./node_modules -prune -o -type f -exec sha256sum {} + | sort';
+      const sums = "cd /db && find . -type f -exec sha256sum {} + | sort; cd /project && find . -path ./media -prune -o -path ./node_modules -prune -o -name '*.iso' -o -type f -exec sha256sum {} + | sort";
       const here = docker('run', '--rm', '-v', `${DEMO}_db:/db`, '-v', `${copy}:/project`, 'composure-e2e-servers', 'sh', '-euc', sums);
       assert.equal(here, inProject(sums));
     });
@@ -703,6 +757,8 @@ const GROUPS = {
       await assert.rejects(restore(), /password is not saved here/);
       await assert.rejects(restore('not the right one'), /not the password of this backup/);
       assert.deepEqual([fingerprint(), startedAt()], [changed, running]);
+      await assert.rejects(download(backup), /password is not saved here/);
+      await assert.rejects(download(backup, { password: 'not the right one' }), /not the password of this backup/);
 
       await succeed((await restore(encryptionPassword)).run);
       assert.equal(fingerprint(), before);
@@ -727,6 +783,18 @@ const GROUPS = {
       await api('DELETE', `/api/jobs/${id}`);
       change();
       await succeed((await api('POST', `/api/backups/${backup.id}/restore`, { files: backup.parts.map((p) => p.file) })).run);
+      assert.equal(fingerprint(), before);
+
+      // What was downloaded is a backup again wherever it is unpacked, now without a password.
+      const folder = await download(backup);
+      mkdirSync(`${DIR}/unpacked`);
+      sudo('cp', '-a', folder, `${DIR}/unpacked`);
+      const other = await add({ type: 'local', name: 'Unpacked', path: `${DIR}/unpacked` });
+      assert.deepEqual(await api('POST', `/api/destinations/${other.id}/scan`), { found: 1, added: 1, removed: 0, locked: false });
+      const [found] = await api('GET', `/api/backups?destination=${other.id}`);
+      assert.deepEqual([found.encrypted, found.parts.map((p) => p.file)], [false, ['project.tar.gz', `volumes/${DEMO}_db.tar.gz`]]);
+      change();
+      await succeed((await api('POST', `/api/backups/${found.id}/restore`, { files: found.parts.map((p) => p.file) })).run);
       assert.equal(fingerprint(), before);
     });
   },
@@ -872,6 +940,56 @@ const GROUPS = {
       allRunning();
       docker('start', NAME);
       await ready();
+    });
+
+    const instance = docker('exec', NAME, 'node', '-e', `console.log(new (require('node:sqlite').DatabaseSync)('/data/composure.db').prepare("SELECT value FROM settings WHERE key = 'instance'").get().value)`);
+    const workers = () => docker('ps', '-aq', '--filter', `label=composure.worker=${instance}`);
+    inProject('head -c 300000000 /dev/urandom > /db/huge');
+    const { id } = await api('POST', '/api/jobs', job('To download', nfs.id));
+    await succeed((await api('POST', `/api/jobs/${id}/run`)).run);
+    const [backup] = await api('GET', `/api/backups?job=${id}`);
+    /** Starts to load the file. The rest waits until somebody reads it. */
+    const begin = async () => {
+      const download = await prepareDownload(backup);
+      const controller = new AbortController();
+      const reader = (await fetchFile(download, { signal: controller.signal })).body.getReader();
+      await reader.read();
+      assert.notEqual(workers(), '');
+      return { reader, controller, show: () => api('GET', `/api/downloads/${download}`) };
+    };
+
+    await check('leave a download: its worker goes too', async () => {
+      const { controller, show } = await begin();
+      await sleep(2000);
+      assert.equal((await show()).state, 'sending', 'nothing is lost while the browser pauses');
+      await assert.rejects(api('DELETE', `/api/backups/${backup.id}`), /download of this backup/);
+      controller.abort();
+      await until('the download is cancelled', async () => (await show()).state === 'cancelled', 10);
+      assert.equal(workers(), '');
+    });
+
+    await check('docker stop during a download: it breaks off, and no worker stays behind', async () => {
+      const { reader } = await begin();
+      const from = Date.now();
+      docker('stop', '-t', '60', NAME);
+      assert.ok(Date.now() - from < 20_000);
+      assert.equal(workers(), '');
+      await assert.rejects(async () => {
+        while (!(await reader.read()).done);
+      }, /terminated/);
+      docker('start', NAME);
+      await ready();
+    });
+
+    await check('a damaged archive: the download breaks off at the end and says why', async () => {
+      const archive = sudo('find', `${DIR}/nfs`, '-path', '*to-download*', '-name', '*_db.tar.gz');
+      sudo('sh', '-euc', `printf damaged | dd of=${archive} bs=1 seek=250000000 conv=notrunc status=none`);
+      const { reader, show } = await begin();
+      await assert.rejects(async () => {
+        while (!(await reader.read()).done);
+      }, /terminated/);
+      const { state, error } = await show();
+      assert.deepEqual([state, error], ['failed', `volumes/${DEMO}_db.tar.gz is damaged: its checksum does not match.`]);
       inProject('rm /db/huge');
     });
   },

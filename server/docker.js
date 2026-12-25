@@ -1,6 +1,7 @@
 // A small client for the parts of the Docker Engine API that Composure needs.
 
 import { Agent, request } from 'node:http';
+import { END, padding, tarHeader } from '../worker/tar.js';
 
 export class DockerError extends Error {
   constructor(message, status) {
@@ -12,38 +13,37 @@ export class DockerError extends Error {
 /** A tar archive holding one file, for "PUT /containers/{id}/archive". */
 export function tarFile(name, content) {
   const body = Buffer.from(content);
-  const header = Buffer.alloc(512);
-  header.write(name, 0, 100);
-  header.write('0000600\0', 100);
-  header.write('0000000\0', 108);
-  header.write('0000000\0', 116);
-  header.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124);
-  header.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136);
-  header.write('        ', 148);
-  header.write('0', 156);
-  header.write('ustar\x0000', 257, 'latin1');
-  header.write(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0')}\0 `, 148);
-  return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512 + 1024)]);
+  return Buffer.concat([tarHeader({ name, size: body.length }), body, padding(body.length), END]);
 }
 
-/** Splits Docker's multiplexed log stream into lines of { stream: 'stdout' | 'stderr', line }. */
-export async function* logLines(stream) {
+/** Splits Docker's multiplexed stream into { stream: 'stdout' | 'stderr', data }. */
+async function* frames(stream) {
   let buffer = Buffer.alloc(0);
-  const partial = { stdout: '', stderr: '' };
-  const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
   for await (const chunk of stream) {
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 8) {
       const length = buffer.readUInt32BE(4);
       if (buffer.length < 8 + length) break;
-      const name = buffer[0] === 2 ? 'stderr' : 'stdout';
-      const lines = (partial[name] + decoders[name].decode(buffer.subarray(8, 8 + length), { stream: true })).split('\n');
+      yield { stream: buffer[0] === 2 ? 'stderr' : 'stdout', data: buffer.subarray(8, 8 + length) };
       buffer = buffer.subarray(8 + length);
-      partial[name] = lines.pop();
-      for (const line of lines) yield { stream: name, line };
     }
   }
-  for (const [name, line] of Object.entries(partial)) if (line) yield { stream: name, line };
+}
+
+/** The lines in such a stream, as { stream, line }. With `raw`, what is in the stream of this name stays as it is, as { stream, data }. */
+export async function* logLines(source, { raw } = {}) {
+  const partial = { stdout: '', stderr: '' };
+  const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
+  for await (const { stream, data } of frames(source)) {
+    if (stream === raw) {
+      yield { stream, data };
+      continue;
+    }
+    const lines = (partial[stream] + decoders[stream].decode(data, { stream: true })).split('\n');
+    partial[stream] = lines.pop();
+    for (const line of lines) yield { stream, line };
+  }
+  for (const [stream, line] of Object.entries(partial)) if (line) yield { stream, line };
 }
 
 export class Docker {
@@ -161,6 +161,16 @@ export class Docker {
     const res = await this.#open('GET', await this.#path(`/containers/${id}/logs?follow=1&stdout=1&stderr=1`), { timeout: 0 });
     if (res.statusCode >= 400) await this.#read(res);
     yield* logLines(res);
+  }
+
+  /**
+   * Connects to a container before it starts, and resolves to its output once that begins: stderr as
+   * lines, and stdout as data. The container has to wait until its output has been read.
+   */
+  async attach(id) {
+    const res = await this.#open('POST', await this.#path(`/containers/${id}/attach?stream=1&stdout=1&stderr=1`), { timeout: 0 });
+    if (res.statusCode >= 400) await this.#read(res);
+    return logLines(res, { raw: 'stdout' });
   }
 
   async wait(id) {

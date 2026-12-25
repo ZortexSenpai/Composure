@@ -1,6 +1,13 @@
 import { go } from './app.js';
+import { missingPassword } from './encryption.js';
 import { chooseSourceFolder } from './folders.js';
-import { api, browseField, checkbox, dialog, field, fmtBytes, fmtDate, form, h, input, plural, select } from './util.js';
+import { browseField, checkbox, dialog, field, fmtBytes, fmtDate, form, h, input, plural, select } from './util.js';
+
+/** When and where a backup was made. */
+export function origins(backup) {
+  const from = backup.source ? `"${backup.source.name}"` : backup.host;
+  return `Backup from ${fmtDate(backup.createdAt)}${from ? `, made on ${from}` : ''}`;
+}
 
 export function restoreDialog(backup, sources) {
   const project = backup.parts.find((part) => part.kind === 'project');
@@ -20,10 +27,7 @@ export function restoreDialog(backup, sources) {
   const chosenSource = () => sources.find((s) => String(s.id) === target.value) ?? null;
   const path = project && input('path', project.path, { class: 'path' });
   const containers = h('span', {});
-  // Only shown when it turns out that no saved password fits.
-  const password = input('password', '', { type: 'password', autocomplete: 'off' });
-  const passwordField = field('Password of this backup', password, 'It was set in Composure when the backup was made. It is saved for the next time.');
-  passwordField.hidden = true;
+  const password = missingPassword();
   const update = () => {
     const isShare = chosenSource() && chosenSource().type !== 'ssh';
     containers.textContent = isShare
@@ -45,17 +49,10 @@ export function restoreDialog(backup, sources) {
         submit: 'Replace with backup',
         save: async (data) => {
           if (target.value === 'unknown') throw new Error('Choose where to restore to');
-          const { run } = await api('POST', `backups/${backup.id}/restore`, {
+          const { run } = await password.send(`backups/${backup.id}/restore`, {
             files: data.getAll('files'),
             path: data.get('path') || null,
             sourceId: Number(target.value) || null,
-            password: password.value,
-          }).catch((err) => {
-            if (err.status === 423) {
-              passwordField.hidden = false;
-              password.focus();
-            }
-            throw err;
           });
           close();
           go(`runs/${run}`);
@@ -68,12 +65,11 @@ export function restoreDialog(backup, sources) {
         () => chooseSourceFolder(chosenSource(), { folder: path.value, choose: (chosen) => (path.value = chosen) })),
       h('div', { class: 'alert warning' },
         'Everything in the selected folders and volumes is deleted and replaced with the backup. Files that this backup excludes stay as they are. ', containers),
-      passwordField,
+      password.field,
     );
     const submit = el.querySelector('[type=submit]');
     submit.classList.replace('primary', 'danger');
     submit.after(h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'));
-    const from = backup.source ? `"${backup.source.name}"` : backup.host;
-    return [h('h2', {}, `Restore ${backup.jobName}`), h('p', { class: 'muted' }, `Backup from ${fmtDate(backup.createdAt)}${from ? `, made on ${from}` : ''}`), el];
+    return [h('h2', {}, `Restore ${backup.jobName}`), h('p', { class: 'muted' }, origins(backup)), el];
   });
 }

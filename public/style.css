@@ -280,6 +280,8 @@ details[open] > summary { margin-bottom: 12px; }
 .dialog h2 { font-size: 17px; margin-bottom: 8px; }
 .dialog form { margin-top: 16px; }
 .dialog .actions { margin-top: 18px; }
+.dialog p + p, .dialog .progress + p, .dialog p + .alert { margin-top: 10px; }
+.dialog .alert + .field:not([hidden]) { margin-top: 16px; }
 
 .with-button { display: flex; gap: 8px; }
 .with-button input { flex: 1; min-width: 0; }

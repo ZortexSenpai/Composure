@@ -2,12 +2,14 @@
 // (or restore) mounted below /src, unless they are on another computer or a share, the "source".
 // Reads one job, does it, and exits.
 
+import { once } from 'node:events';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { findPassword, passwordCheck } from './age.js';
 import { openDestination } from './destinations.js';
+import { downloadSize, packBackup } from './download.js';
 import { rsyncExcludes } from './excludes.js';
-import { checkSpace, clear, distrustRecent, listFiles, pack, requireFolder, sha256, unpack } from './files.js';
+import { checkSpace, clear, distrustRecent, listFiles, pack, requireFolder, requireSpace, sha256, unpack } from './files.js';
 import { backupPath, folderProblem, isBackupDir, sourceNameProblem } from './names.js';
 import { formatBytes, report } from './report.js';
 import { openSource } from './sources.js';
@@ -22,17 +24,20 @@ const ATTRIBUTES = ['-AX', '--filter=-x security.selinux', '--filter=-x trusted.
 
 const plural = (n, word) => `${n.toLocaleString('en')} ${word}${n === 1 ? '' : 's'}`;
 
-/** Tells the server that everything is prepared; it now stops the containers and then sends the signal. */
-function containersStopped() {
+/** Tells the server that everything is prepared, and waits for its signal to go on. */
+function serverReady(details) {
   return new Promise((resolve) => {
     const alive = setInterval(() => {}, 60_000); // a signal handler alone does not keep Node running
     process.once('SIGUSR2', () => {
       clearInterval(alive);
       resolve();
     });
-    report.send({ type: 'ready' });
+    report.send({ type: 'ready', ...details });
   });
 }
+
+/** The server stops the containers before it sends the signal. */
+const containersStopped = () => serverReady();
 
 /**
  * Copies with ACLs and extended attributes, or without them where they cannot be stored.
@@ -141,7 +146,8 @@ async function backup(job, destination, source) {
         changed = packed.changed;
         parts.push({ ...part, files: list.files, size: list.size, bytes: packed.bytes, sha256: packed.sha256 });
       } else {
-        const args = [...COPY, `--files-from=${LIST_FILE}`, '--from0', '--ignore-missing-args', ...linkArgs(part)];
+        // The list begins with the folder itself, and rsync adds what is directly in it, even if it is not listed.
+        const args = [...COPY, `--files-from=${LIST_FILE}`, '--from0', '--ignore-missing-args', ...rsyncExcludes(excludes), ...linkArgs(part)];
         changed = await withAttributes((more) => destination.copyIn(folders[i], `${path}/${part.file}`, [...args, ...more], onProgress), label);
         parts.push({ ...part, files: list.files, size: list.size, bytes: list.size });
       }
@@ -255,6 +261,48 @@ async function restore(job, destination, source) {
   return {};
 }
 
+/** Sends a backup to stdout as one .tar file. Whatever can go wrong should do so before that, when it can still be explained. */
+async function download({ folder, dir, manifest, passwords }, destination) {
+  const path = backupPath(folder, dir);
+  const password = manifest.encryption ? await findPassword(passwords, manifest.encryption.check) : null;
+  if (manifest.encryption && !password) throw new Error('This backup is encrypted, and none of the saved passwords fits.');
+  const archive = manifest.format === 'archive';
+  let root = destination.local(path);
+  if (!root) {
+    await mkdir(`${ROOT}staging`, { recursive: true, mode: 0o700 });
+    requireSpace(`${ROOT}staging`, manifest.bytes);
+    const label = 'Copying from the destination';
+    if (archive) root = await destination.download(path, manifest.parts.map((p) => p.file), report.progress(label, manifest.bytes));
+    else {
+      root = `${ROOT}staging/download/${dir}`;
+      let before = 0;
+      const progress = report.progress(label, manifest.bytes);
+      for (const part of manifest.parts) {
+        await mkdir(`${root}/${part.file}`, { recursive: true, mode: 0o700 });
+        await destination.copyOut(`${path}/${part.file}`, `${root}/${part.file}`, [...COPY, ...ATTRIBUTES], (done) => progress(before + done));
+        before += part.bytes;
+      }
+    }
+  }
+  for (const part of manifest.parts) {
+    if (!archive) await requireFolder(`${root}/${part.file}`, `${part.file} in the backup`);
+    else {
+      const { size } = await stat(`${root}/${part.file}`).catch(() => {
+        throw new Error(`${part.file} is missing from the backup.`);
+      });
+      if (size !== part.bytes) throw new Error(`${part.file} is damaged: it should have ${part.bytes} bytes, but has ${size}.`);
+    }
+  }
+
+  await serverReady({ size: downloadSize(manifest, dir) });
+  let bytes = 0;
+  for await (const chunk of packBackup({ root, dir, manifest, password })) {
+    bytes += chunk.length;
+    if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
+  }
+  return { bytes };
+}
+
 /** Looks for backups everywhere at the destination. "locked" says that no saved password fits the newest encrypted one. */
 async function scan(job, destination) {
   const found = await destination.manifests();
@@ -297,6 +345,7 @@ async function browse(job, destination, source) {
 const OPERATIONS = {
   backup,
   restore,
+  download,
   test: async (_, destination, source) => (destination ?? source).test(),
   scan,
   browse,
@@ -311,6 +360,7 @@ try {
   const file = `${ROOT}job/job.json`;
   const job = JSON.parse(await readFile(file, 'utf8'));
   await rm(file); // it holds the credentials
+  if (job.op === 'download') report.leaveStdout();
   await mkdir(`${ROOT}tmp`, { recursive: true });
   const destination = job.destination ? await openDestination(job.destination, ROOT) : null;
   let source = null;

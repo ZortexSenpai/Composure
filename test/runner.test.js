@@ -141,9 +141,10 @@ test('a password of its own counts more than the destination, and is never repla
   assert.deepEqual(await backUp(), encrypted('its own'));
   const [backup] = store.backups({ jobId: job.id });
   saveJob(null);
-  assert.deepEqual(await backUp(), encrypted('of the destination'));
+  // Before the next backup: goodBackup() only knows the newest one, unless both are made in the same second.
   await ended(runner.startRestore(backup, { files: ['project.tar.gz.age'], path: null }));
   assert.deepEqual(workerJobs.at(-1).passwords, ['of the destination', 'its own']);
+  assert.deepEqual(await backUp(), encrypted('of the destination'));
   saveDestination(undefined, ['of the destination']);
   assert.deepEqual(await backUp(), ['success', null, 1, undefined, 'project.tar.gz']);
 
@@ -168,6 +169,19 @@ test('before a restore, the password of the backup has to be known', async () =>
   assert.deepEqual(workerJobs.at(-1), { op: 'unlock', passwords: ['the right one'], check: 'the check' });
   await runner.unlock(backup, '');
   assert.deepEqual(store.otherPasswords(), ['the right one'], 'it is remembered');
+});
+
+test('a backup that is being downloaded is not deleted meanwhile', async () => {
+  await ended(runner.startBackup(job));
+  const [backup] = store.backups({ jobId: job.id });
+  work = (input, emit, options) => (input.op === 'download' ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Cancelled()))) : goodBackup(input, emit));
+  const { id } = runner.downloads.start(backup);
+  await assert.rejects(runner.deleteBackup(backup), { status: 409 });
+  await ended(runner.startBackup(job));
+  assert.deepEqual(workerJobs.at(-1).hold, [backup.dir]);
+  await runner.downloads.cancel(id);
+  await ended(runner.startBackup(job));
+  assert.deepEqual(workerJobs.at(-1).hold, []);
 });
 
 test('a volume that is gone is mentioned, and its last backup kept, for a week', async () => {

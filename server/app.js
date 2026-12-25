@@ -184,6 +184,8 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
     };
   };
 
+  const unlock = (target, { password }) => runner.unlock(target, typeof password === 'string' ? password.normalize('NFC').trim() : '');
+
   const open = {
     'GET /healthz': () => ({ ok: true }),
     'GET /api/session': ({ req }) => ({ setup: auth.needsSetup, authenticated: auth.isAuthenticated(req) }),
@@ -297,10 +299,29 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
     'POST /api/backups/:id/restore': async ({ id, body }) => {
       const target = backup(id);
       const input = restoreInput({ sourceId: origin(target), ...body }, target, { sources: store.sources(), destinations: store.destinations() });
-      await runner.unlock(target, typeof body.password === 'string' ? body.password.normalize('NFC').trim() : '');
+      await unlock(target, body);
       return { run: runner.startRestore(target, input) };
     },
+    'POST /api/backups/:id/download': async ({ id, body }) => {
+      const target = backup(id);
+      await unlock(target, body);
+      return runner.downloads.start(target);
+    },
     'DELETE /api/backups/:id': ({ id }) => runner.deleteBackup(backup(id)),
+
+    'GET /api/downloads/:id': ({ id }) => runner.downloads.show(id),
+    'DELETE /api/downloads/:id': ({ id }) => runner.downloads.cancel(id),
+    'GET /api/downloads/:id/file': ({ id, res }) => {
+      const { name, size } = runner.downloads.open(id);
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'content-type': 'application/x-tar',
+        'content-disposition': `attachment; filename="${name}"`,
+        'cache-control': 'no-store',
+        ...(size !== null && { 'content-length': size }),
+      });
+      return runner.downloads.send(id, res);
+    },
   };
 
   function match(table, method, path) {
@@ -323,7 +344,8 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
       throw new HttpError(415, 'Expected Content-Type: application/json');
     }
     const body = req.method === 'GET' ? null : await readJson(req);
-    const result = (await found.route({ req, id: found.id, params: url.searchParams, body })) ?? { ok: true };
+    const result = (await found.route({ req, res, id: found.id, params: url.searchParams, body })) ?? { ok: true };
+    if (res.headersSent) return; // a file
     if (result.cookie) sendJson(res, 200, { ok: true }, { 'set-cookie': result.cookie });
     else sendJson(res, 200, result);
   }
@@ -338,7 +360,8 @@ export function createApp({ store, hosts, runner, scheduler, notifier, auth, ver
       } catch (err) {
         const status = err instanceof HttpError ? err.status : err instanceof DockerError ? 502 : 500;
         if (status === 500) console.error(`${req.method} ${path}: ${err.stack}`);
-        sendJson(res, status, { error: err.message });
+        if (res.headersSent) res.destroy();
+        else sendJson(res, status, { error: err.message });
       }
       return;
     }

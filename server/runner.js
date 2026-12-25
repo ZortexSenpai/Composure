@@ -8,6 +8,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { EXTENSION as ENCRYPTED } from '../worker/age.js';
 import { dirName, slug } from '../worker/names.js';
+import { Downloads } from './downloads.js';
 import { conflict, needsPassword, notFound } from './errors.js';
 import { affectedContainers, containerName, dependencies, findProjects, startOrder, volumePath } from './projects.js';
 import { Cancelled } from './worker.js';
@@ -26,6 +27,7 @@ export class Runner {
     this.active = null;
     this.ready = false;
     this.stopping = false;
+    this.downloads = new Downloads((backup, options) => this.#download(backup, options));
   }
 
   // ---------- Queue ----------
@@ -128,6 +130,7 @@ export class Runner {
     this.stopping = true;
     for (const controller of this.waiting.values()) controller.abort(); // they go on after the next start
     if (this.active && this.store.run(this.active.id).kind === 'backup') this.active.controller.abort();
+    await this.downloads.stop();
     while (this.active || this.waiting.size) await sleep(100);
   }
 
@@ -290,7 +293,8 @@ export class Runner {
         source,
         destination: this.#destination(job.destinationId),
         stops: job.containers !== 'keep',
-        uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, hold, parts,
+        uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, parts,
+        hold: [...hold, ...this.downloads.backups.filter((b) => b.jobId === job.id).map((b) => b.dir)],
         leftovers: leftovers.map((l) => ({ folder: l.folder, dir: l.dir })),
         previousDir: previous?.dir ?? null,
         password,
@@ -546,8 +550,11 @@ export class Runner {
   }
 
   /** Runs a worker for something other than a run. */
-  #work(job, options) {
-    return this.workers.run(job, { ...options, onEvent: (event) => event.type === 'hostKey' && this.store.saveHostKey(event.id, event.hostKey) });
+  #work(job, { onEvent = () => {}, ...options } = {}) {
+    return this.workers.run(job, {
+      ...options,
+      onEvent: (event, control) => (event.type === 'hostKey' ? this.store.saveHostKey(event.id, event.hostKey) : onEvent(event, control)),
+    });
   }
 
   /** Tests a destination or source, and remembers the result. */
@@ -591,11 +598,17 @@ export class Runner {
     if (!encryption) return;
     const passwords = entered ? [entered] : this.#passwords(destinationId);
     const { fits } = passwords.length ? await this.#work({ op: 'unlock', passwords, check: encryption.check }) : { fits: false };
-    if (!fits) throw needsPassword(entered ? 'This is not the password of this backup' : 'This backup is encrypted, and its password is not saved here. Enter it to restore the backup.');
+    if (!fits) throw needsPassword(entered ? 'This is not the password of this backup' : 'This backup is encrypted, and its password is not saved here. Enter it to continue.');
     if (entered) this.store.rememberPassword(entered);
   }
 
+  #download({ destinationId, folder, dir, manifest }, options) {
+    const passwords = manifest.encryption ? this.#passwords(destinationId) : [];
+    return this.#work({ op: 'download', destination: this.#destination(destinationId), folder, dir, manifest, passwords }, options);
+  }
+
   async deleteBackup(backup) {
+    if (this.downloads.backups.some((b) => b.id === backup.id)) throw conflict('Wait until the download of this backup has ended');
     if (this.isBusy({ jobId: backup.jobId }) || this.store.activeRuns().some((run) => run.backupId === backup.id)) {
       throw conflict('Wait until the current run of this backup has ended');
     }

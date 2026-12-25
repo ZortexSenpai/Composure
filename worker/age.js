@@ -16,6 +16,7 @@ const WORK = 18; // 2^18, as age itself uses: about a second and 256 MB for each
 const MAX_WORK = 20;
 const HEADER = /^(age-encryption\.org\/v1\n-> scrypt ([A-Za-z0-9+/]{22}) ([1-9]\d?)\n([A-Za-z0-9+/]{43})\n---) ([A-Za-z0-9+/]{43})\n/;
 const MAX_HEADER = 1024;
+const HEADER_LENGTH = 150; // of the files encrypted here
 
 const base64 = (data) => Buffer.from(data).toString('base64').replace(/=+$/, '');
 const hkdf = (key, salt, info) => Buffer.from(hkdfSync('sha256', key, salt, info, 32));
@@ -99,6 +100,12 @@ export function encrypt(password) {
       settle(() => pieces.end((piece) => this.push(piece)), done);
     },
   });
+}
+
+/** How long the content of a file is that was encrypted here. */
+export function contentSize(bytes) {
+  const sealed = bytes - HEADER_LENGTH - 16;
+  return sealed - Math.ceil(sealed / (PIECE + TAG)) * TAG;
 }
 
 export class WrongPassword extends Error {}
