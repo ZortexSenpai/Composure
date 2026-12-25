@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0](https://github.com/ZortexSenpai/Composure/compare/v1.2.0...v1.3.0) (2026-12-25)
+
+### Features
+
+* add S3 buckets as destinations ([163b581](https://github.com/ZortexSenpai/Composure/commit/163b581b947e5f7c3c520e3d9565e10e61478630))
+
 ## [1.2.0](https://github.com/ZortexSenpai/Composure/compare/v1.1.1...v1.2.0) (2026-12-25)
 
 ### Features
