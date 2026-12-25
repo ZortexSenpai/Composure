@@ -18,6 +18,12 @@ function port(name, raw) {
   return n;
 }
 
+/** Strict, so that a typo never changes who gets in. */
+function flag(name, raw) {
+  if (!['true', 'false'].includes(raw.toLowerCase())) throw new Error(`${name} must be true or false, got "${raw}"`);
+  return raw.toLowerCase() === 'true';
+}
+
 /** unix:///var/run/docker.sock or tcp://host:2375, as options for node:http. */
 function dockerHost(raw) {
   if (raw.startsWith('unix://')) return { socketPath: raw.slice('unix://'.length) };
@@ -36,12 +42,15 @@ function dockerHost(raw) {
 export function loadConfig(source = process.env) {
   const adminPassword = env(source, 'ADMIN_PASSWORD');
   if (adminPassword && adminPassword.length < 8) throw new Error('ADMIN_PASSWORD must have at least 8 characters');
+  const disableAuth = flag('DISABLE_AUTH', env(source, 'DISABLE_AUTH', 'false'));
+  if (disableAuth && adminPassword) throw new Error('ADMIN_PASSWORD and DISABLE_AUTH=true contradict each other; remove one of them');
   return {
     host: env(source, 'HOST', '0.0.0.0'),
     port: port('PORT', env(source, 'PORT', '8080')),
     dataDir: resolve(env(source, 'DATA_DIR', '/data')),
     docker: dockerHost(env(source, 'DOCKER_HOST', 'unix:///var/run/docker.sock')),
     adminPassword,
+    disableAuth,
     secretKey: env(source, 'SECRET_KEY'),
     // Only needed when Composure cannot find out its own image, e.g. outside a container.
     workerImage: env(source, 'WORKER_IMAGE'),

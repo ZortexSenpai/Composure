@@ -6,14 +6,18 @@ services:
     restart: unless-stopped
     # Gives a running backup time to start the stopped containers again.
     stop_grace_period: 2m
+    # Behind Traefik, remove "ports": it does not need them, and nobody can get around it then.
+    # Behind another reverse proxy on this host, use "127.0.0.1:8080:8080" for the same reason.
     ports:
-      # Behind a reverse proxy on this host, use "127.0.0.1:8080:8080" so that nobody can get around the proxy.
       - "8080:8080"
     environment:
       # Schedules use this time zone.
       TZ: Europe/Berlin
       # Optional: sets the password for the web UI here instead of on first use.
       # ADMIN_PASSWORD: change-me-please
+      # Optional: no login at all. Only behind a reverse proxy with a login of its own (Authelia, Authentik, basic
+      # auth): whoever can open the web UI controls this Docker host.
+      # DISABLE_AUTH: "true"
       # Optional: encrypts the saved credentials with this instead of a key file in the data volume.
       # SECRET_KEY: a-long-random-text
     volumes:
@@ -21,9 +25,25 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # The database with all settings and credentials.
       - composure-data:/data
+    # Behind Traefik: remove the "#" from these lines and from "networks" at the end of this file, and set your own
+    # domain. The names of the entry point, certificate resolver and network are those of your Traefik.
+    # labels:
+    #   traefik.enable: "true"
+    #   traefik.http.routers.composure.rule: Host(`composure.example.com`)
+    #   traefik.http.routers.composure.entrypoints: websecure
+    #   traefik.http.routers.composure.tls.certresolver: letsencrypt
+    #   traefik.http.services.composure.loadbalancer.server.port: "8080"
+    #   # A login in front of it, needed with DISABLE_AUTH:
+    #   # traefik.http.routers.composure.middlewares: authelia@docker
+    # networks:
+    #   - traefik
     # Only on hosts with SELinux (Fedora, Bazzite, RHEL), where containers may not use the Docker socket otherwise:
     # security_opt:
     #   - label=disable
 
 volumes:
   composure-data:
+
+# networks:
+#   traefik:
+#     external: true

@@ -34,8 +34,9 @@ export function settingsPage() {
           h('dt', {}, 'Version'), h('dd', {}, state.version))),
       h('section', { class: 'card' },
         h('h2', {}, 'Password'),
-        state.fixedPassword
-          ? h('p', { class: 'muted' }, 'The password is set with the ADMIN_PASSWORD variable. Change it there.')
+        state.authDisabled
+          ? h('p', { class: 'muted' }, 'The login is turned off with the DISABLE_AUTH variable. Whoever can open this page controls the Docker host.')
+          : state.fixedPassword ? h('p', { class: 'muted' }, 'The password is set with the ADMIN_PASSWORD variable. Change it there.')
           : form(
             {
               submit: 'Change password',
@@ -48,7 +49,7 @@ export function settingsPage() {
             field('Current password', input('current', '', { type: 'password', autocomplete: 'current-password' })),
             field('New password', input('password', '', { type: 'password', autocomplete: 'new-password' }), 'At least 8 characters'),
           )),
-      button('Log out', async () => {
+      !state.authDisabled && button('Log out', async () => {
         await api('POST', 'logout');
         window.dispatchEvent(new Event('logged-out'));
       }),

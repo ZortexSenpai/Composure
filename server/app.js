@@ -193,6 +193,7 @@ export function createApp({ store, hosts, runner, scheduler, auth, version, publ
         ready: runner.ready,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         fixedPassword: auth.fixed,
+        authDisabled: auth.disabled,
         destinations: store.destinations().map((d) => ({ ...showPlace(d), backups: stats.byDestination.get(d.id) ?? null })),
         sources: store.sources().map(showPlace),
         jobs: store.jobs().map((j) => ({

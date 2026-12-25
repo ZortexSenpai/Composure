@@ -1,4 +1,5 @@
 // One password protects the web UI. It is set on first use, or with ADMIN_PASSWORD.
+// DISABLE_AUTH lets everyone in, for a reverse proxy that has a login of its own.
 
 import { createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -17,10 +18,11 @@ async function hashPassword(password, salt = randomBytes(16)) {
 const equal = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 export class Auth {
-  /** @param {{store: object, adminPassword?: string}} options */
-  static async create({ store, adminPassword = '' }) {
+  /** @param {{store: object, adminPassword?: string, disabled?: boolean}} options */
+  static async create({ store, adminPassword = '', disabled = false }) {
     const auth = new Auth();
     auth.store = store;
+    auth.disabled = disabled;
     auth.fixed = Boolean(adminPassword);
     auth.failures = new Map();
     auth.verifier = store.setting('password');
@@ -32,7 +34,7 @@ export class Auth {
   }
 
   get needsSetup() {
-    return !this.verifier;
+    return !this.disabled && !this.verifier;
   }
 
   async #matches(password) {
@@ -51,6 +53,7 @@ export class Auth {
   }
 
   isAuthenticated(req) {
+    if (this.disabled) return true;
     const token = this.#token(req);
     return Boolean(this.verifier && token && this.store.hasSession(this.#tokenHash(token)));
   }
@@ -75,13 +78,20 @@ export class Auth {
     this.store.setSetting('password', verifier);
   }
 
+  /** Otherwise anyone could choose the password that counts once the login is back on. */
+  #requireEnabled() {
+    if (this.disabled) throw conflict('The login is turned off with DISABLE_AUTH');
+  }
+
   async setup(req, password) {
+    this.#requireEnabled();
     if (!this.needsSetup) throw conflict('A password has already been set');
     await this.#setPassword(password);
     return this.#startSession(req);
   }
 
   async login(req, password) {
+    this.#requireEnabled();
     const ip = req.socket.remoteAddress;
     const now = Date.now();
     const failed = this.failures.get(ip) ?? { count: 0, until: 0 };
@@ -102,6 +112,7 @@ export class Auth {
   }
 
   async changePassword(req, { current, password }) {
+    this.#requireEnabled();
     if (this.fixed) throw conflict('The password is set with ADMIN_PASSWORD; change it there');
     if (!(await this.#matches(String(current ?? '')))) throw new HttpError(403, 'The current password is wrong');
     await this.#setPassword(password);
