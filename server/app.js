@@ -4,7 +4,7 @@ import { extname, join, relative, sep } from 'node:path';
 import { DockerError } from './docker.js';
 import { HttpError, badRequest, conflict, notFound } from './errors.js';
 import { findProjects } from './projects.js';
-import { destinationInput, fingerprint, jobInput, restoreInput } from './validate.js';
+import { containsItself, destinationFolder, fingerprint, jobInput, placeInput, restoreInput } from './validate.js';
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -79,7 +79,7 @@ function unique(what, action) {
 }
 
 /** @param {{store: object, docker: object, runner: object, scheduler: object, auth: object, version: string, publicDir: string}} deps */
-export function createApp({ store, docker, runner, scheduler, auth, version, publicDir }) {
+export function createApp({ store, hosts, runner, scheduler, auth, version, publicDir }) {
   const staticFiles = loadStatic(publicDir);
 
   const find = (what, row) => {
@@ -87,19 +87,92 @@ export function createApp({ store, docker, runner, scheduler, auth, version, pub
     return row;
   };
   const destination = (id) => find('destination', store.destination(id));
+  const source = (id) => find('source', store.source(id));
   const job = (id) => find('backup', store.job(id));
   const backup = (id) => find('backup', store.backup(id));
 
-  const showDestination = (d) => ({ ...d, fingerprint: fingerprint(d.config.hostKey) });
+  const showPlace = (d) => ({ ...d, fingerprint: fingerprint(d.config.hostKey) });
   const showRun = (run) => run && { ...run, containers: undefined, progress: runner.progress(run.id) };
+  /** The source a backup was made from: null for a Docker host, undefined if there is none like it here. */
+  const origin = ({ jobId, manifest: { source: made } }) => {
+    if (!made) return null;
+    const alike = store.sources().filter((s) => s.type === made.type && s.config.host === made.host && s.config.share === made.share);
+    const used = jobId && store.job(jobId).sourceId;
+    return (alike.find((s) => s.id === used) ?? alike[0])?.id;
+  };
   const showBackup = ({ manifest, ...b }) => ({
     ...b,
+    sourceId: origin({ jobId: b.jobId, manifest }),
+    source: manifest.source ?? null,
     format: manifest.format,
     jobName: manifest.jobName,
     host: manifest.host,
     project: manifest.project,
     parts: manifest.parts.map(({ kind, name, path, file, files, size, bytes }) => ({ kind, name, path, file, files, size, bytes })),
   });
+
+  /** The projects and volumes of a source, or of this host without one. */
+  const showDocker = async (sourceId) => {
+    try {
+      const [containers, volumes, info] = await hosts.use(sourceId, (docker) => Promise.all([docker.containers(), docker.volumes(), docker.info()]));
+      return {
+        ok: true,
+        host: info.Name,
+        version: info.ServerVersion,
+        projects: findProjects(containers, volumes),
+        volumes: volumes.map((v) => v.Name).sort(),
+      };
+    } catch (err) {
+      return { ok: false, error: err.message, connected: Boolean(err.connected), projects: [], volumes: [] };
+    }
+  };
+
+  const sourceFolder = (params) => {
+    const folder = (params.get('folder') ?? '').split('/').filter(Boolean);
+    if (folder.some((name) => name === '..' || name === '.')) throw badRequest('Folder must not contain ".."');
+    return folder.join('/');
+  };
+
+  /** Destinations and sources are managed in the same way. */
+  const placeRoutes = (role, get) => {
+    const key = `${role}Id`; // in jobs and runs
+    const idle = (id) => {
+      if (runner.isBusy({ [key]: id })) throw conflict(`Wait until the current run with this ${role} has ended`);
+    };
+    const save = (id, input) => {
+      for (const j of store.jobs().filter((other) => id && other[key] === id)) {
+        const places = { source: j.sourceId && store.source(j.sourceId), destination: store.destination(j.destinationId), [role]: input };
+        if (containsItself(j, places.source, places.destination)) throw badRequest(`The backups of "${j.name}" would be stored inside a folder that it backs up`);
+      }
+      return showPlace(get(unique('destination or source', () => store.saveDestination(id, input))));
+    };
+    return {
+      [`POST /api/${role}s`]: async ({ body }) => save(null, await placeInput(role, body, null)),
+      [`PUT /api/${role}s/:id`]: async ({ id, body }) => {
+        const existing = get(id);
+        idle(id);
+        // Unreadable after SECRET_KEY has changed. Entering them again must still be possible.
+        let saved = {};
+        try {
+          saved = store.destinationSecrets(id);
+        } catch {
+          // fall through: placeInput asks for whatever is missing
+        }
+        return save(id, await placeInput(role, body, existing, saved));
+      },
+      [`DELETE /api/${role}s/:id`]: ({ id }) => {
+        const { name } = get(id);
+        const users = store.jobs().filter((j) => j[key] === id);
+        if (users.length) throw conflict(`"${name}" is still used by ${users.map((j) => `"${j.name}"`).join(', ')}`);
+        idle(id);
+        store.deleteDestination(id);
+      },
+      [`POST /api/${role}s/:id/test`]: ({ id }) => {
+        get(id);
+        return runner.test(role, id);
+      },
+    };
+  };
 
   const open = {
     'GET /healthz': () => ({ ok: true }),
@@ -120,7 +193,8 @@ export function createApp({ store, docker, runner, scheduler, auth, version, pub
         ready: runner.ready,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         fixedPassword: auth.fixed,
-        destinations: store.destinations().map((d) => ({ ...showDestination(d), backups: stats.byDestination.get(d.id) ?? null })),
+        destinations: store.destinations().map((d) => ({ ...showPlace(d), backups: stats.byDestination.get(d.id) ?? null })),
+        sources: store.sources().map(showPlace),
         jobs: store.jobs().map((j) => ({
           ...j,
           next: scheduler.next(j.id),
@@ -131,67 +205,41 @@ export function createApp({ store, docker, runner, scheduler, auth, version, pub
       };
     },
 
-    'GET /api/docker': async () => {
-      try {
-        const [containers, volumes, info] = await Promise.all([docker.containers(), docker.volumes(), docker.info()]);
-        return {
-          ok: true,
-          host: info.Name,
-          version: info.ServerVersion,
-          projects: findProjects(containers, volumes),
-          volumes: volumes.map((v) => v.Name).sort(),
-        };
-      } catch (err) {
-        return { ok: false, error: err.message, projects: [], volumes: [] };
-      }
-    },
+    'GET /api/docker': () => showDocker(null),
+    /** The folders to choose from on this Docker host. */
+    'GET /api/docker/folders': ({ params }) => runner.browseSource(null, sourceFolder(params)),
 
-    'POST /api/destinations': async ({ body }) => {
-      const { name, type, config, secrets } = await destinationInput(body, null);
-      const id = unique('destination', () => store.saveDestination(null, { name, type, config, secrets }));
-      return showDestination(destination(id));
+    ...placeRoutes('destination', destination),
+    ...placeRoutes('source', source),
+    'GET /api/sources/:id/docker': ({ id }) => {
+      source(id);
+      return showDocker(id);
     },
-    'PUT /api/destinations/:id': async ({ id, body }) => {
-      const existing = destination(id);
-      if (runner.isBusy({ destinationId: id })) throw conflict('Wait until the current run to this destination has ended');
-      // Unreadable after SECRET_KEY has changed. Entering them again must still be possible.
-      let saved = {};
-      try {
-        saved = store.destinationSecrets(id);
-      } catch {
-        // fall through: destinationInput asks for whatever is missing
-      }
-      const input = await destinationInput(body, existing, saved);
-      unique('destination', () => store.saveDestination(id, input));
-      return showDestination(destination(id));
-    },
-    'DELETE /api/destinations/:id': ({ id }) => {
-      const { name } = destination(id);
-      const users = store.jobs().filter((j) => j.destinationId === id);
-      if (users.length) throw conflict(`"${name}" is still used by ${users.map((j) => `"${j.name}"`).join(', ')}`);
-      if (runner.isBusy({ destinationId: id })) throw conflict('Wait until the current run to this destination has ended');
-      store.deleteDestination(id);
-    },
-    'POST /api/destinations/:id/test': async ({ id }) => {
-      destination(id);
-      return runner.testDestination(id);
+    'GET /api/sources/:id/folders': ({ id, params }) => {
+      source(id);
+      return runner.browseSource(id, sourceFolder(params));
     },
     'POST /api/destinations/:id/scan': async ({ id }) => {
       destination(id);
       if (runner.isBusy({ destinationId: id })) throw conflict('Wait until the current run to this destination has ended');
       return runner.scanDestination(id);
     },
+    /** The folders to choose from for a backup. */
+    'GET /api/destinations/:id/folders': ({ id, params }) => {
+      destination(id);
+      return runner.browseDestination(id, destinationFolder(params.get('folder')));
+    },
 
     'POST /api/jobs': ({ body }) => {
-      const input = jobInput(body, { destinations: store.destinations() });
+      const input = jobInput(body, { destinations: store.destinations(), sources: store.sources(), jobs: store.jobs() });
       const id = unique('backup', () => store.saveJob(null, input));
       scheduler.refresh();
       return job(id);
     },
     'PUT /api/jobs/:id': ({ id, body }) => {
-      job(id);
+      const existing = job(id);
       if (runner.isBusy({ jobId: id })) throw conflict('Wait until the current run of this backup has ended');
-      const input = jobInput(body, { destinations: store.destinations() });
+      const input = jobInput(body, { destinations: store.destinations(), sources: store.sources(), jobs: store.jobs(), existing });
       unique('backup', () => store.saveJob(id, input));
       scheduler.refresh();
       return job(id);
@@ -219,7 +267,7 @@ export function createApp({ store, docker, runner, scheduler, auth, version, pub
     },
     'POST /api/backups/:id/restore': ({ id, body }) => {
       const target = backup(id);
-      return { run: runner.startRestore(target, restoreInput(body, target.manifest)) };
+      return { run: runner.startRestore(target, restoreInput({ sourceId: origin(target), ...body }, target, { sources: store.sources(), destinations: store.destinations() })) };
     },
     'DELETE /api/backups/:id': ({ id }) => runner.deleteBackup(backup(id)),
   };

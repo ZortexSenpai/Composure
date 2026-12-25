@@ -64,6 +64,17 @@ export function affectedContainers(containers, { project, volumes, paths }) {
   });
 }
 
+/**
+ * Where the data of a volume is on its host, for copying it without Docker. Throws for volumes
+ * that Docker mounts from elsewhere: their folder is empty while no container uses them.
+ */
+export function volumePath({ Name: name, Driver: driver, Options: options, Mountpoint: path }) {
+  if (driver && driver !== 'local') throw new Error(`The volume "${name}" uses the driver "${driver}", which only Docker itself can read`);
+  if (options?.type === 'none' && options.device) return options.device;
+  if (options?.device || options?.type) throw new Error(`The volume "${name}" is not stored on that computer but mounted from ${options.device ?? options.type}`);
+  return path;
+}
+
 /** Sorts containers so that each one comes after the ones it depends on (depends_on in the Compose file). */
 export function startOrder(containers) {
   const key = (project, service) => `${project}/${service}`;

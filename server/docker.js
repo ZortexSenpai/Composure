@@ -47,9 +47,9 @@ export async function* logLines(stream) {
 }
 
 export class Docker {
-  constructor(target) {
+  constructor(target, { keepAlive = false } = {}) {
     this.target = target;
-    this.agent = new Agent({ keepAlive: false });
+    this.agent = new Agent(keepAlive ? { keepAlive, maxSockets: 2 } : {});
     this.version = null;
   }
 
@@ -101,6 +101,8 @@ export class Docker {
   async call(method, path, options) {
     return this.#read(await this.#open(method, await this.#path(path), options));
   }
+
+  async close() {}
 
   info() {
     return this.call('GET', '/info');

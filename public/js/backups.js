@@ -2,7 +2,7 @@ import { progressText, runsTable } from './activity.js';
 import { go, refresh } from './app.js';
 import { restoreDialog } from './restore.js';
 import { describeSchedule } from './schedule.js';
-import { api, button, confirmDialog, fmtBytes, fmtDate, h, plural, relative, statusIcon, toast } from './util.js';
+import { api, button, confirmDialog, fmtBytes, fmtDate, h, location, plural, relative, statusIcon, toast } from './util.js';
 
 export const partLabel = (part) => ({ project: 'Project folder', folder: part.path, volume: part.name })[part.kind];
 
@@ -33,12 +33,13 @@ function lastResult(job) {
 
 const isActive = (job) => ['queued', 'running'].includes(job.lastRun?.status);
 
-function jobRow(job, destinations) {
+function jobRow(job, { sources, destinations }) {
+  const source = sources.find((s) => s.id === job.sourceId);
   return h('li', { class: 'row' },
     statusIcon(job.lastRun?.status ?? 'none'),
     h('div', { class: 'row-main' },
       h('a', { class: 'row-title', href: `#/jobs/${job.id}` }, job.name),
-      h('div', { class: 'muted' }, `${contents(job)} to ${destinations.find((d) => d.id === job.destinationId).name}`)),
+      h('div', { class: 'muted' }, `${contents(job)}${source ? ` from ${source.name}` : ''} to ${destinations.find((d) => d.id === job.destinationId).name}`)),
     h('div', { class: 'row-info' }, h('div', { class: 'label' }, 'Last backup'), h('div', {}, lastResult(job))),
     h('div', { class: 'row-info' }, h('div', { class: 'label' }, 'Next backup'), h('div', {}, job.next ? relative(job.next) : h('span', { class: 'muted' }, 'Not scheduled'))),
     button('Back up now', () => start(job), { disabled: isActive(job), 'aria-label': `Back up ${job.name} now` }));
@@ -50,8 +51,9 @@ function firstSteps(state) {
       active && h('a', { class: 'btn primary', href }, label));
   const hasDestination = state.destinations.length > 0;
   return h('section', { class: 'card' }, h('ol', { class: 'steps' },
-    step('1', 'Add a destination', 'An NFS or SMB share, or another computer reached over SSH.', '#/destinations/new', 'Add destination', !hasDestination),
-    step('2', 'Set up a backup', 'Choose a Compose project, and when to back it up.', '#/jobs/new', 'New backup', hasDestination)));
+    step('1', 'Add a destination', 'An NFS or SMB share, another computer reached over SSH, or a folder on this host.', '#/destinations/new', 'Add destination', !hasDestination),
+    step('2', 'Set up a backup', 'Choose a Compose project, and when to back it up.', '#/jobs/new', 'New backup', hasDestination)),
+    h('p', { class: 'muted' }, 'Is the project on another computer, such as a VPS? ', h('a', { href: '#/sources/new' }, 'Add it as a source'), '.'));
 }
 
 export const backupsPage = () => ({
@@ -59,13 +61,13 @@ export const backupsPage = () => ({
   live: true,
   load: () => api('GET', 'docker'),
   render: (state, docker) => {
-    const covered = new Set(state.jobs.map((job) => job.project));
+    const covered = new Set(state.jobs.filter((job) => !job.sourceId).map((job) => job.project));
     const uncovered = docker.projects.filter((p) => !covered.has(p.name));
     return [
       h('div', { class: 'title' }, h('h1', {}, 'Backups'), state.jobs.length > 0 && h('a', { class: 'btn primary', href: '#/jobs/new' }, 'New backup')),
       !docker.ok && h('div', { class: 'alert error' }, docker.error),
       state.jobs.length
-        ? h('section', { class: 'card flush' }, h('ul', { class: 'rows' }, state.jobs.map((job) => jobRow(job, state.destinations))))
+        ? h('section', { class: 'card flush' }, h('ul', { class: 'rows' }, state.jobs.map((job) => jobRow(job, state))))
         : firstSteps(state),
       state.destinations.length > 0 && uncovered.length > 0 && h('section', {},
         h('h2', { class: 'section-title' }, 'Compose projects without a backup'),
@@ -79,7 +81,7 @@ export const backupsPage = () => ({
 });
 
 /** A table of backups with buttons to restore and delete them. */
-export function backupsTable(backups, { empty }) {
+export function backupsTable(backups, { sources }, empty) {
   if (!backups.length) return h('p', { class: 'empty' }, empty);
   return h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, h('th', {}, 'Date'), h('th', {}, 'Contents'), h('th', { class: 'num' }, 'Size'), h('th', {}, h('span', { class: 'sr-only' }, 'Actions')))),
@@ -89,7 +91,7 @@ export function backupsTable(backups, { empty }) {
         h('td', {}, h('ul', { class: 'parts' }, backup.parts.map((part) => h('li', {}, partLabel(part), h('span', { class: 'muted' }, ` ${fmtBytes(part.size)}`))))),
         h('td', { class: 'num nowrap' }, fmtBytes(backup.bytes)),
         h('td', { class: 'actions-cell' },
-          button('Restore…', () => restoreDialog(backup)),
+          button('Restore…', () => restoreDialog(backup, sources)),
           button('Delete…', () => confirmDialog({
             title: 'Delete this backup?',
             text: `The backup of "${backup.jobName}" from ${fmtDate(backup.createdAt)} will be deleted from the destination. This cannot be undone.`,
@@ -110,6 +112,7 @@ export const jobPage = (id) => ({
     const job = state.jobs.find((j) => j.id === id);
     if (!job) return h('div', { class: 'alert error' }, 'This backup does not exist any more.');
     const destination = state.destinations.find((d) => d.id === job.destinationId);
+    const source = state.sources.find((s) => s.id === job.sourceId);
     const row = (label, ...value) => [h('dt', {}, label), h('dd', {}, ...value)];
     return [
       h('div', { class: 'title' }, h('h1', {}, job.name),
@@ -126,15 +129,17 @@ export const jobPage = (id) => ({
         button('Back up now', () => start(job), { kind: 'primary', disabled: isActive(job) })),
       isActive(job) && h('a', { class: 'alert', href: `#/runs/${job.lastRun.id}` }, statusIcon(job.lastRun.status), h('span', {}, lastResult(job))),
       h('section', { class: 'card' }, h('dl', { class: 'facts' },
+        source && row('Source', h('a', { href: `#/sources/${source.id}` }, source.name)),
         job.path && row('Project folder', h('span', { class: 'path' }, job.path)),
         job.extraPaths.length > 0 && row('More folders', job.extraPaths.map((path) => h('div', { class: 'path' }, path))),
         row('Volumes', job.volumeMode === 'project' ? `All volumes of ${job.project}` : job.volumes.join(', ') || 'None'),
         job.excludes.length > 0 && row('Excluded', h('span', { class: 'path' }, job.excludes.join(', '))),
-        row('Containers', { stop: 'Stopped during the backup', pause: 'Paused during the backup', keep: 'Keep running' }[job.containers]),
-        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'archive' ? 'compressed archives' : 'plain files'} in ${job.folder}`),
+        source?.type !== 'nfs' && source?.type !== 'smb' && row('Containers', { stop: 'Stopped during the backup', pause: 'Paused during the backup', keep: 'Keep running' }[job.containers]),
+        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'archive' ? 'compressed archives' : 'plain files'}`),
+        row('Stored in', h('span', { class: 'path' }, location(destination, job.folder))),
         row('Schedule', describeSchedule(job.schedule), job.next && h('span', { class: 'muted' }, ` – next ${fmtDate(job.next)}`)),
         row('Keep', job.keep ? `The newest ${plural(job.keep, 'backup')}` : 'All backups'))),
-      h('section', {}, h('h2', { class: 'section-title' }, 'Backups'), h('div', { class: 'card' }, backupsTable(backups, { empty: 'There are no backups yet.' }))),
+      h('section', {}, h('h2', { class: 'section-title' }, 'Backups'), h('div', { class: 'card' }, backupsTable(backups, state, 'There are no backups yet.'))),
       h('section', {}, h('h2', { class: 'section-title' }, 'History'), h('div', { class: 'card' }, runsTable(runs, { showName: false }))),
     ];
   },

@@ -56,7 +56,7 @@ export class Store {
     this.sql('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
   }
 
-  // ---------- Destinations ----------
+  // ---------- Destinations and sources ----------
 
   #destination(row) {
     const destination = parse('destinations', row);
@@ -68,20 +68,32 @@ export class Store {
   }
 
   destinations() {
-    return this.sql('SELECT * FROM destinations ORDER BY name COLLATE NOCASE').all().map((row) => this.#destination(row));
+    return this.#places('destination');
+  }
+
+  sources() {
+    return this.#places('source');
+  }
+
+  #places(role) {
+    return this.sql('SELECT * FROM destinations WHERE role = ? ORDER BY name COLLATE NOCASE').all(role).map((row) => this.#destination(row));
   }
 
   destination(id) {
-    return this.#destination(this.sql('SELECT * FROM destinations WHERE id = ?').get(id));
+    return this.#destination(this.sql("SELECT * FROM destinations WHERE id = ? AND role = 'destination'").get(id));
   }
 
-  /** Decrypted credentials; only for building worker jobs, never for the browser. */
+  source(id) {
+    return this.#destination(this.sql("SELECT * FROM destinations WHERE id = ? AND role = 'source'").get(id));
+  }
+
+  /** Decrypted credentials of either; only for connecting, never for the browser. */
   destinationSecrets(id) {
     const row = this.sql('SELECT secrets FROM destinations WHERE id = ?').get(id);
     return row?.secrets ? this.secretBox.open(row.secrets) : {};
   }
 
-  saveDestination(id, { name, type, config, secrets }) {
+  saveDestination(id, { role = 'destination', name, type, config, secrets }) {
     const sealed = Object.keys(secrets).length ? this.secretBox.seal(secrets) : null;
     if (id) {
       this.sql('UPDATE destinations SET name = ?, type = ?, config = ?, secrets = ?, test = NULL WHERE id = ?').run(
@@ -90,14 +102,16 @@ export class Store {
       return id;
     }
     return Number(
-      this.sql('INSERT INTO destinations (name, type, config, secrets, created_at) VALUES (?, ?, ?, ?, ?)').run(
-        name, type, JSON.stringify(config), sealed, Date.now(),
+      this.sql('INSERT INTO destinations (role, name, type, config, secrets, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+        role, name, type, JSON.stringify(config), sealed, Date.now(),
       ).lastInsertRowid,
     );
   }
 
-  setDestinationConfig(id, config) {
-    this.sql('UPDATE destinations SET config = ? WHERE id = ?').run(JSON.stringify(config), id);
+  /** Remembers the host key seen on the first connection. */
+  saveHostKey(id, hostKey) {
+    const config = JSON.parse(this.sql('SELECT config FROM destinations WHERE id = ?').get(id).config);
+    if (!config.hostKey) this.sql('UPDATE destinations SET config = ? WHERE id = ?').run(JSON.stringify({ ...config, hostKey }), id);
   }
 
   setDestinationTest(id, test) {
@@ -121,20 +135,20 @@ export class Store {
   saveJob(id, job) {
     const values = [
       job.name, job.project, job.path, JSON.stringify(job.extraPaths), job.volumeMode, JSON.stringify(job.volumes),
-      JSON.stringify(job.excludes), job.containers, job.format, job.destinationId, job.schedule, job.keep,
+      JSON.stringify(job.excludes), job.containers, job.format, job.sourceId ?? null, job.destinationId, job.folder, job.schedule, job.keep,
     ];
     if (id) {
       this.sql(
         `UPDATE jobs SET name = ?, project = ?, path = ?, extra_paths = ?, volume_mode = ?, volumes = ?,
-         excludes = ?, containers = ?, format = ?, destination_id = ?, schedule = ?, keep = ? WHERE id = ?`,
+         excludes = ?, containers = ?, format = ?, source_id = ?, destination_id = ?, folder = ?, schedule = ?, keep = ? WHERE id = ?`,
       ).run(...values, id);
       return id;
     }
     return Number(
       this.sql(
         `INSERT INTO jobs (name, project, path, extra_paths, volume_mode, volumes, excludes, containers, format,
-         destination_id, schedule, keep, uid, folder, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(...values, randomUUID(), job.folder, Date.now()).lastInsertRowid,
+         source_id, destination_id, folder, schedule, keep, uid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(...values, randomUUID(), Date.now()).lastInsertRowid,
     );
   }
 
@@ -144,12 +158,12 @@ export class Store {
 
   // ---------- Runs ----------
 
-  createRun({ jobId = null, backupId = null, destinationId, name, kind, trigger, params = null }) {
+  createRun({ jobId = null, backupId = null, sourceId = null, destinationId, name, kind, trigger, params = null }) {
     return Number(
       this.sql(
-        `INSERT INTO runs (job_id, backup_id, destination_id, name, kind, trigger, status, params, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
-      ).run(jobId, backupId, destinationId, name, kind, trigger, params && JSON.stringify(params), Date.now()).lastInsertRowid,
+        `INSERT INTO runs (job_id, backup_id, source_id, destination_id, name, kind, trigger, status, params, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      ).run(jobId, backupId, sourceId, destinationId, name, kind, trigger, params && JSON.stringify(params), Date.now()).lastInsertRowid,
     );
   }
 
@@ -183,7 +197,7 @@ export class Store {
 
   /** Directories of failed runs that may still hold an incomplete backup. */
   leftovers(jobId, destinationId) {
-    return this.sql("SELECT id, dir FROM runs WHERE job_id = ? AND destination_id = ? AND leftover = 1 AND status <> 'running'").all(jobId, destinationId);
+    return this.sql("SELECT id, folder, dir FROM runs WHERE job_id = ? AND destination_id = ? AND leftover = 1 AND status <> 'running'").all(jobId, destinationId);
   }
 
   addLog(runId, level, message) {

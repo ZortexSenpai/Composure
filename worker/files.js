@@ -2,7 +2,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, createWriteStream, lstatSync, openSync, readdirSync, rmdirSync, statfsSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, lstatSync, lutimesSync, openSync, readdirSync, rmdirSync, statfsSync, unlinkSync, writeSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -210,6 +210,29 @@ export function clear(root, excludes) {
   walk('');
 }
 
+/**
+ * Makes rsync compare the content of recently written files when it updates this copy, although
+ * their size and time are the same: it only looks at whole seconds, and a write through a memory
+ * map changes the time only once until the data reaches the disk. An hour also allows for a clock
+ * that is wrong.
+ */
+export function distrustRecent(root, since = Date.now() - 3_600_000) {
+  const walk = (dir) => {
+    for (const name of readdirSync(raw(`${root}/${dir}`), 'latin1')) {
+      const path = `${dir}${name}`;
+      const full = raw(`${root}/${path}`);
+      const info = lstatSync(full);
+      if (info.isDirectory()) walk(`${path}/`);
+      else if (info.isFile() && info.mtimeMs >= since) {
+        // With several links, the file may also belong to an older backup, which must not be changed.
+        if (info.nlink > 1) unlinkSync(full);
+        else lutimesSync(full, 0, 0);
+      }
+    }
+  };
+  walk('');
+}
+
 /** Fails unless `size` bytes fit into `root` once its current content (`current` bytes) is gone. */
 export function checkSpace(root, size, current) {
   const fs = statfsSync(root);
@@ -221,6 +244,8 @@ export function checkSpace(root, size, current) {
 }
 
 export async function requireFolder(path, label) {
-  const info = await stat(path);
+  const info = await stat(path).catch((err) => {
+    throw err.code === 'ENOENT' ? new Error(`${label} does not exist`) : err;
+  });
   if (!info.isDirectory()) throw new Error(`${label} is a file; only folders can be backed up`);
 }

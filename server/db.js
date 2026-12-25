@@ -12,7 +12,7 @@ const MIGRATIONS = [
   CREATE TABLE destinations (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
-    type TEXT NOT NULL,             -- nfs | smb | ssh
+    type TEXT NOT NULL,             -- local (only destinations) | nfs | smb | ssh
     config TEXT NOT NULL,           -- JSON, nothing secret
     secrets TEXT,                   -- encrypted JSON, see secrets.js
     test TEXT,                      -- JSON: result of the last connection test
@@ -23,7 +23,7 @@ const MIGRATIONS = [
     id INTEGER PRIMARY KEY,
     uid TEXT NOT NULL UNIQUE,       -- written into every backup, so that jobs never touch each other's backups
     name TEXT NOT NULL UNIQUE,
-    folder TEXT NOT NULL,           -- directory below the destination, fixed when the job is created
+    folder TEXT NOT NULL,           -- where backups go, below the destination's folder
     project TEXT,                   -- Compose project name
     path TEXT,                      -- project folder on the Docker host
     extra_paths TEXT NOT NULL,      -- JSON array: more folders on the Docker host
@@ -82,6 +82,17 @@ const MIGRATIONS = [
     UNIQUE (destination_id, folder, dir)
   );
   CREATE INDEX backups_job ON backups (job_id, created_at);
+  `,
+  // The folder of a job can change, so runs remember in which one their directory is.
+  `
+  ALTER TABLE runs ADD COLUMN folder TEXT;
+  UPDATE runs SET folder = (SELECT folder FROM jobs WHERE jobs.id = runs.job_id) WHERE dir IS NOT NULL;
+  `,
+  // Sources are where projects are, if not on this Docker host. They are saved like destinations.
+  `
+  ALTER TABLE destinations ADD COLUMN role TEXT NOT NULL DEFAULT 'destination'; -- destination | source
+  ALTER TABLE jobs ADD COLUMN source_id INTEGER REFERENCES destinations(id);    -- NULL: this Docker host
+  ALTER TABLE runs ADD COLUMN source_id INTEGER;  -- where the data is read, or restored to
   `,
 ];
 

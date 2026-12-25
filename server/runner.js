@@ -2,12 +2,13 @@
 //
 // Containers are stopped only once the worker has reached the destination, and started again
 // as soon as their data has been read. Which containers were stopped is saved before stopping
-// them, so that they are started again even if Composure itself is killed in between.
+// them, so that they are started again even if Composure itself is killed in between. If they are
+// on another computer that cannot be reached any more, it keeps trying.
 
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dirName, slug } from '../worker/names.js';
 import { conflict, notFound } from './errors.js';
-import { affectedContainers, containerName, dependencies, findProjects, startOrder } from './projects.js';
+import { affectedContainers, containerName, dependencies, findProjects, startOrder, volumePath } from './projects.js';
 import { Cancelled } from './worker.js';
 
 const HEALTH_TIMEOUT = 120_000;
@@ -15,9 +16,10 @@ const list = (names) => new Intl.ListFormat('en').format(names);
 const dateFormat = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 
 export class Runner {
-  constructor({ store, docker, workers, version }) {
-    Object.assign(this, { store, docker, workers, version });
+  constructor({ store, hosts, workers, version, retryDelay = 10_000 }) {
+    Object.assign(this, { store, hosts, workers, version, retryDelay });
     this.queue = [];
+    this.waiting = new Map(); // runs that only have to start containers again on an unreachable computer
     this.active = null;
     this.ready = false;
     this.stopping = false;
@@ -25,20 +27,22 @@ export class Runner {
 
   // ---------- Queue ----------
 
-  isBusy({ jobId, destinationId }) {
-    return this.store.activeRuns().some((run) => (jobId && run.jobId === jobId) || (destinationId && run.destinationId === destinationId));
+  isBusy({ jobId, destinationId, sourceId }) {
+    return this.store.activeRuns().some((run) =>
+      (jobId && run.jobId === jobId) || (destinationId && run.destinationId === destinationId) || (sourceId && run.sourceId === sourceId));
   }
 
   startBackup(job, trigger = 'manual') {
     if (this.isBusy({ jobId: job.id })) throw conflict(`"${job.name}" is already running or waiting`);
-    return this.#enqueue({ jobId: job.id, destinationId: job.destinationId, name: job.name, kind: 'backup', trigger });
+    return this.#enqueue({ jobId: job.id, sourceId: job.sourceId, destinationId: job.destinationId, name: job.name, kind: 'backup', trigger });
   }
 
+  /** `params` are { files, path, sourceId }: what to restore, where the project folder goes, and on which source. */
   startRestore(backup, params) {
     const job = backup.jobId && this.store.job(backup.jobId);
     if (job && this.isBusy({ jobId: job.id })) throw conflict(`"${job.name}" is already running or waiting`);
     return this.#enqueue({
-      jobId: backup.jobId, backupId: backup.id, destinationId: backup.destinationId,
+      jobId: backup.jobId, backupId: backup.id, sourceId: params.sourceId ?? null, destinationId: backup.destinationId,
       name: job?.name ?? backup.manifest.jobName, kind: 'restore', trigger: 'manual', params,
     });
   }
@@ -70,6 +74,8 @@ export class Runner {
       this.store.updateRun(id, { status: 'cancelled', finished_at: Date.now() });
     } else if (run.status !== 'running') {
       throw conflict('This run has already ended');
+    } else if (this.waiting.has(id)) {
+      this.waiting.get(id).abort();
     } else if (run.kind === 'restore') {
       throw conflict('A restore cannot be cancelled: it would leave incomplete data behind');
     } else {
@@ -97,13 +103,11 @@ export class Runner {
     for (const run of this.store.activeRuns()) {
       if (run.status === 'running') {
         const log = (level, message) => this.store.addLog(run.id, level, message);
-        log('error', 'Composure was stopped during this run');
-        const problems = run.touched ? [] : await this.#startContainers(run, log);
-        this.store.updateRun(run.id, {
-          status: 'failed',
-          error: this.#failure(run, 'Composure was stopped during this run', problems),
-          finished_at: Date.now(),
-        });
+        const error = 'Composure was stopped during this run';
+        log('error', error);
+        const { problems, unreachable } = run.touched ? { problems: [] } : await this.#startContainers(run, log);
+        if (unreachable) this.#startLater(run, { status: 'failed', error }, unreachable, log);
+        else this.#end(run, { status: 'failed', error }, problems);
         // Not awaited: an unreachable destination must not hold up other backups.
         if (run.leftover) this.#removeLeftover(run.id);
       } else if (run.kind === 'backup') {
@@ -119,8 +123,9 @@ export class Runner {
   /** Aborts the current run and resolves once its containers are running again. */
   async stop() {
     this.stopping = true;
+    for (const controller of this.waiting.values()) controller.abort(); // they go on after the next start
     if (this.active && this.store.run(this.active.id).kind === 'backup') this.active.controller.abort();
-    while (this.active) await sleep(100);
+    while (this.active || this.waiting.size) await sleep(100);
   }
 
   // ---------- One run ----------
@@ -145,15 +150,51 @@ export class Runner {
     active.progress = null;
 
     const run = this.store.run(id);
-    const problems = status && run.touched ? [] : await this.#startContainers(run, log);
+    const { problems, unreachable } = status && run.touched ? { problems: [] } : await this.#startContainers(run, log);
+    status ??= active.warnings ? 'warning' : 'success';
+    if (status === 'cancelled' && run.leftover) await this.#removeLeftover(id);
+    if (unreachable) this.#startLater(run, { status, error }, unreachable, log);
+    else this.#end(run, { status, error }, problems);
+  }
+
+  #end(run, { status, error }, problems) {
     if (status === 'failed' || problems.length) {
       status = 'failed';
       error = this.#failure(run, error, problems);
     }
-    status ??= active.warnings ? 'warning' : 'success';
-    if (status === 'cancelled' && run.leftover) await this.#removeLeftover(id);
-    this.store.updateRun(id, { status, error, finished_at: Date.now() });
+    this.store.updateRun(run.id, { status, error, finished_at: Date.now() });
     this.store.trimRuns();
+  }
+
+  /**
+   * Keeps trying to start the containers of a run on a computer that cannot be reached, while
+   * other runs go on. The run ends when they have been started, or when it is cancelled.
+   */
+  #startLater(run, outcome, unreachable, log) {
+    const controller = new AbortController();
+    this.waiting.set(run.id, controller);
+    this.#keepStarting(run, outcome, unreachable, log, controller.signal)
+      .catch((err) => console.error(`Run ${run.id}: ${err.stack}`))
+      .finally(() => this.waiting.delete(run.id));
+  }
+
+  async #keepStarting(run, outcome, unreachable, log, signal) {
+    const names = list(run.containers.map((c) => c.name));
+    log('error', `${unreachable}. These containers are still stopped: ${names}. Composure keeps trying to start them.`);
+    let problems = [`${names} (${unreachable})`];
+    try {
+      for (let delay = this.retryDelay; ; delay = Math.min(delay * 2, 600_000)) {
+        await sleep(delay, undefined, { signal, ref: false });
+        const result = await this.#startContainers(run, log);
+        if (result.unreachable) continue;
+        problems = result.problems;
+        break;
+      }
+    } catch (err) {
+      if (!signal.aborted) throw err;
+      if (this.stopping) return; // still marked as running, so recover() takes over
+    }
+    this.#end(run, outcome, problems);
   }
 
   #failure(run, error, problems) {
@@ -169,9 +210,17 @@ export class Runner {
     return parts.filter(Boolean).join(' ');
   }
 
+  /** What the worker needs to know to reach a destination or source. */
+  #access({ id, name, type, config }) {
+    return { id, name, type, config, secrets: this.store.destinationSecrets(id) };
+  }
+
   #destination(id) {
-    const { type, config } = this.store.destination(id);
-    return { type, config, secrets: this.store.destinationSecrets(id) };
+    return this.#access(this.store.destination(id));
+  }
+
+  #source(id) {
+    return id ? this.#access(this.store.source(id)) : null;
   }
 
   /**
@@ -185,7 +234,7 @@ export class Runner {
         log(event.level, event.message);
       }
       else if (event.type === 'progress') active.progress = { label: event.label, done: event.done, total: event.total };
-      else if (event.type === 'hostKey') this.saveHostKey(run.destinationId, event.hostKey);
+      else if (event.type === 'hostKey') this.store.saveHostKey(event.id, event.hostKey);
       else if (event.type === 'touched') this.store.updateRun(run.id, { touched: 1 });
       else if (event.type === 'cleaned') this.store.updateRun(run.id, { leftover: 0 });
       else if (event.type === 'ready') {
@@ -195,17 +244,22 @@ export class Runner {
     };
   }
 
-  async #backup(run, active, log) {
-    const job = this.store.job(run.jobId);
+  async #backup({ id, jobId }, active, log) {
+    const job = this.store.job(jobId);
+    // Both may have changed since the run was queued.
+    this.store.updateRun(id, { source_id: job.sourceId, destination_id: job.destinationId });
+    const run = this.store.run(id);
     const destination = this.store.destination(job.destinationId);
-    const [containers, volumes, info] = await Promise.all([this.docker.containers(), this.docker.volumes(), this.docker.info()]);
-    const { parts, sources } = this.#backupParts(job, containers, volumes, log);
+    const source = this.#source(job.sourceId);
+    const [containers, volumes, info] = this.#needsDocker(job)
+      ? await this.hosts.use(job.sourceId, (docker) => Promise.all([docker.containers(), docker.volumes(), docker.info()]))
+      : [[], [], null];
+    const { parts, mounts } = this.#backupParts(job, source, containers, volumes, log);
     const created = new Date();
-    const dir = dirName(created);
+    const dir = dirName(created, job.uid);
     const leftovers = this.store.leftovers(job.id, job.destinationId);
-    // The destination may have changed since the run was queued.
-    this.store.updateRun(run.id, { dir, leftover: 1, destination_id: job.destinationId });
-    log('info', `Backing up to "${destination.name}"`);
+    this.store.updateRun(run.id, { folder: job.folder, dir, leftover: 1 });
+    log('info', `Backing up ${source ? `from "${source.name}" ` : ''}to "${destination.name}"${job.folder && `, folder ${job.folder}`}`);
 
     const previous = this.store
       .backups({ jobId: job.id })
@@ -220,9 +274,11 @@ export class Runner {
     const { backups, leftovers: remaining } = await this.workers.run(
       {
         op: 'backup',
+        source,
         destination: this.#destination(job.destinationId),
+        stops: job.containers !== 'keep',
         uid: job.uid, folder: job.folder, dir, format: job.format, keep: job.keep, parts,
-        leftovers: leftovers.map((l) => l.dir),
+        leftovers: leftovers.map((l) => ({ folder: l.folder, dir: l.dir })),
         previousDir: previous?.dir ?? null,
         manifest: {
           composure: 1,
@@ -230,14 +286,15 @@ export class Runner {
           jobUid: job.uid,
           jobName: job.name,
           project: job.project,
-          host: info.Name,
+          host: info?.Name ?? source.config.host,
+          source: source && { name: source.name, type: source.type, host: source.config.host, share: source.config.share },
           createdAt: created.toISOString(),
           format: job.format,
           excludes: job.excludes,
         },
       },
       {
-        sources,
+        mounts,
         signal: active.controller.signal,
         onEvent: (event, control) => {
           // The upload can go on while the containers are starting.
@@ -248,17 +305,25 @@ export class Runner {
     ).finally(() => restarting);
     this.store.setJobBackups(job, backups);
     this.store.updateRun(run.id, { leftover: 0, bytes: backups.find((b) => b.dir === dir)?.manifest.bytes ?? null });
-    for (const { id, dir: old } of leftovers) if (!remaining.includes(old)) this.store.updateRun(id, { leftover: 0 });
+    for (const l of leftovers) {
+      if (!remaining.some((r) => r.folder === l.folder && r.dir === l.dir)) this.store.updateRun(l.id, { leftover: 0 });
+    }
   }
 
-  #backupParts(job, containers, volumes, log) {
+  /** Folders on a source can be copied without its Docker, as long as no containers have to be stopped. */
+  #needsDocker(job) {
+    return !job.sourceId || job.containers !== 'keep' || job.volumeMode === 'project' || job.volumes.length > 0;
+  }
+
+  /** What to back up: as mounts from this host, or with the paths to read them "from" on a source. */
+  #backupParts(job, source, containers, volumes, log) {
     const extension = job.format === 'archive' ? '.tar.gz' : '';
     const parts = [];
-    const sources = [];
-    const add = (type, source, part) => {
+    const mounts = [];
+    const add = (type, name, part, from = name) => {
       const root = `src/${parts.length}`;
-      parts.push({ ...part, root, file: part.file + extension });
-      sources.push({ type, source, target: root });
+      parts.push({ ...part, ...(source ? { from } : { root }), file: part.file + extension });
+      if (!source) mounts.push({ type, source: name, target: root });
     };
     if (job.path) add('bind', job.path, { kind: 'project', path: job.path, label: 'the project folder', file: 'project', excludes: job.excludes });
     const names = new Set();
@@ -278,10 +343,18 @@ export class Runner {
     for (const name of wanted) {
       const volume = volumes.find((v) => v.Name === name);
       if (!volume) throw new Error(`The volume "${name}" does not exist any more. Remove it from the backup or create it again.`);
-      add('volume', name, { kind: 'volume', name, labels: volume.Labels ?? {}, label: `volume ${name}`, file: `volumes/${name}`, excludes: [] });
+      let from;
+      try {
+        if (source) from = volumePath(volume);
+      } catch (err) {
+        if (job.volumeMode === 'selected') throw err;
+        log('warning', `${err.message}. It is not backed up.`);
+        continue;
+      }
+      add('volume', name, { kind: 'volume', name, labels: volume.Labels ?? {}, label: `volume ${name}`, file: `volumes/${name}`, excludes: [] }, from);
     }
     if (!parts.length) throw new Error('There is nothing to back up: no folder is set and no volumes were found');
-    return { parts, sources };
+    return { parts, mounts };
   }
 
   async #restore(run, active, log) {
@@ -293,41 +366,53 @@ export class Runner {
       .filter((part) => files.includes(part.file))
       .map((part) => ({ ...part, original: part.path, path: part.kind === 'project' && path ? path : part.path }));
 
-    const volumes = await this.docker.volumes();
-    for (const part of chosen.filter((p) => p.kind === 'volume' && !volumes.some((v) => v.Name === p.name))) {
-      // With its labels, so that Docker Compose accepts the volume as its own.
-      await this.docker.createVolume(part.name, part.labels ?? {});
-      log('info', `Created the volume ${part.name}`);
+    const source = this.#source(run.sourceId);
+    log('info', `Restoring the backup from ${dateFormat.format(new Date(manifest.createdAt))} on "${this.store.destination(backup.destinationId).name}"${source ? ` to "${source.name}"` : ''}`);
+    const chosenVolumes = chosen.filter((p) => p.kind === 'volume');
+    if (chosenVolumes.length) {
+      await this.hosts.use(run.sourceId, async (docker) => {
+        const volumes = await docker.volumes();
+        for (const part of chosenVolumes) {
+          let volume = volumes.find((v) => v.Name === part.name);
+          if (!volume) {
+            // With its labels, so that Docker Compose accepts the volume as its own.
+            volume = await docker.createVolume(part.name, part.labels ?? {});
+            log('info', `Created the volume ${part.name}`);
+          }
+          if (source) part.to = volumePath(volume);
+        }
+      });
     }
-    log('info', `Restoring the backup from ${dateFormat.format(new Date(manifest.createdAt))} on "${this.store.destination(backup.destinationId).name}"`);
 
     const inPlace = chosen.some((part) => part.path === part.original);
     const inUse = {
       project: inPlace ? manifest.project : null,
-      volumes: chosen.filter((p) => p.kind === 'volume').map((p) => p.name),
+      volumes: chosenVolumes.map((p) => p.name),
       paths: chosen.filter((p) => p.path).map((p) => p.path),
     };
     await this.workers.run(
       {
         op: 'restore',
+        source,
         destination: this.#destination(backup.destinationId),
         folder: backup.folder, dir: backup.dir, format: manifest.format,
-        parts: chosen.map(({ file, bytes, size, files: count, sha256, kind, name, path: target }, i) => ({
+        parts: chosen.map(({ file, bytes, size, files: count, sha256, kind, name, path: target, to = target }, i) => ({
           file, bytes, size, files: count, sha256,
-          root: `src/${i}`,
+          ...(source ? { to } : { root: `src/${i}` }),
           label: kind === 'volume' ? `volume ${name}` : target,
           excludes: kind === 'volume' ? [] : manifest.excludes,
         })),
       },
       {
         writable: true,
-        sources: chosen.map((part, i) => ({
+        mounts: source ? [] : chosen.map((part, i) => ({
           type: part.kind === 'volume' ? 'volume' : 'bind',
           source: part.kind === 'volume' ? part.name : part.path,
           target: `src/${i}`,
         })),
         signal: active.controller.signal,
-        onEvent: this.#events(run, active, log, { mode: 'stop', inUse }),
+        // A share has no Docker, so there is nothing that could be stopped.
+        onEvent: this.#events(run, active, log, { mode: source && source.type !== 'ssh' ? 'keep' : 'stop', inUse }),
       },
     );
     this.store.updateRun(run.id, { bytes: chosen.reduce((sum, p) => sum + p.bytes, 0) });
@@ -337,8 +422,11 @@ export class Runner {
   // ---------- Containers ----------
 
   async #stopContainers(run, mode, inUse, log, signal) {
-    if (mode === 'keep') return;
-    const affected = affectedContainers(await this.docker.containers(), inUse);
+    if (mode !== 'keep') await this.hosts.use(run.sourceId, (docker) => this.#stopWith(docker, run, mode, inUse, log, signal));
+  }
+
+  async #stopWith(docker, run, mode, inUse, log, signal) {
+    const affected = affectedContainers(await docker.containers(), inUse);
     const self = await this.workers.ownContainer();
     // Dependents stop first. The list is kept in the order in which to start again.
     const order = startOrder(affected.filter((c) => c.Id !== self?.Id));
@@ -347,7 +435,7 @@ export class Runner {
     for (const c of order.reverse()) {
       signal.throwIfAborted();
       const name = containerName(c);
-      if (mode === 'stop' && (await this.docker.inspect(c.Id)).HostConfig.AutoRemove) {
+      if (mode === 'stop' && (await docker.inspect(c.Id)).HostConfig.AutoRemove) {
         log('warning', `${name} keeps running: it was started with --rm, so stopping would delete it`);
         continue;
       }
@@ -358,21 +446,30 @@ export class Runner {
         .map((o) => o.Id);
       stopped.unshift({ id: c.Id, name, mode, waitFor });
       this.store.updateRun(run.id, { containers: stopped });
-      await (mode === 'pause' ? this.docker.pause(c.Id) : this.docker.stop(c.Id));
+      await (mode === 'pause' ? docker.pause(c.Id) : docker.stop(c.Id));
     }
     if (stopped.length) log('info', `${mode === 'pause' ? 'Paused' : 'Stopped'} ${list(stopped.map((c) => c.name))}`);
   }
 
-  /** Starts the run's stopped containers again. Resolves to a list of problems. */
+  /** Starts the run's stopped containers again. Resolves to a list of problems, or why their Docker is unreachable. */
   async #startContainers(run, log) {
-    const containers = run.containers ?? [];
-    if (!containers.length) return [];
+    if (!run.containers?.length) return { problems: [] };
+    try {
+      return await this.hosts.use(run.sourceId, (docker) => this.#startWith(docker, run, log));
+    } catch (err) {
+      return { problems: [`${list(run.containers.map((c) => c.name))} (${err.message})`] };
+    }
+  }
+
+  async #startWith(docker, run, log) {
+    const { containers } = run;
     const problems = [];
     for (const { id, name, mode, waitFor } of containers) {
       try {
-        for (const other of waitFor) await this.#healthy(other);
-        await (mode === 'pause' ? this.docker.unpause(id) : this.docker.start(id));
+        for (const other of waitFor) await this.#healthy(docker, other);
+        await (mode === 'pause' ? docker.unpause(id) : docker.start(id));
       } catch (err) {
+        if (err.unreachable) return { problems, unreachable: err.message };
         if (mode === 'pause' && /not paused/.test(err.message)) continue; // stopped before it was paused
         log('error', `Cannot start ${name} again: ${err.message}`);
         problems.push(`${name} (${err.message})`);
@@ -382,29 +479,23 @@ export class Runner {
       log('info', `Started ${list(containers.map((c) => c.name))}`);
       this.store.updateRun(run.id, { containers: null });
     }
-    return problems;
+    return { problems };
   }
 
   /** Waits until a container reports healthy, as "depends_on: condition: service_healthy" asks for. */
-  async #healthy(id) {
+  async #healthy(docker, id) {
     for (const end = Date.now() + HEALTH_TIMEOUT; Date.now() < end; await sleep(1000)) {
-      const { State } = await this.docker.inspect(id);
+      const { State } = await docker.inspect(id);
       if (!State.Running || !State.Health || State.Health.Status !== 'starting') return;
     }
   }
 
   // ---------- Destinations and single backups ----------
 
-  saveHostKey(destinationId, hostKey) {
-    const { config } = this.store.destination(destinationId);
-    if (!config.hostKey) this.store.setDestinationConfig(destinationId, { ...config, hostKey });
-  }
-
   async #removeLeftover(runId) {
     try {
       const run = this.store.run(runId);
-      const job = this.store.job(run.jobId);
-      await this.workers.run({ op: 'delete', destination: this.#destination(run.destinationId), folder: job.folder, dirs: [run.dir] });
+      await this.workers.run({ op: 'delete', destination: this.#destination(run.destinationId), folder: run.folder, dirs: [run.dir] });
       this.store.updateRun(runId, { leftover: 0 });
     } catch (err) {
       // The next backup of this job tries again.
@@ -412,14 +503,23 @@ export class Runner {
     }
   }
 
-  async testDestination(id) {
+  /** Runs a worker for something other than a run. */
+  #work(job, options) {
+    return this.workers.run(job, { ...options, onEvent: (event) => event.type === 'hostKey' && this.store.saveHostKey(event.id, event.hostKey) });
+  }
+
+  /** Tests a destination or source, and remembers the result. */
+  async test(role, id) {
     let test;
     try {
-      const result = await this.workers.run(
-        { op: 'test', destination: this.#destination(id) },
-        { onEvent: (event) => event.type === 'hostKey' && this.saveHostKey(id, event.hostKey) },
-      );
+      const result = await this.#work({ op: 'test', [role]: role === 'source' ? this.#source(id) : this.#destination(id) });
       test = { ok: true, at: Date.now(), ...result };
+      if (role === 'source' && this.store.source(id).type === 'ssh') {
+        test.docker = await this.hosts.use(id, (docker) => docker.info()).then(
+          (info) => ({ ok: true, version: info.ServerVersion }),
+          (err) => ({ ok: false, error: err.message }),
+        );
+      }
     } catch (err) {
       test = { ok: false, at: Date.now(), error: err.message };
     }
@@ -428,11 +528,20 @@ export class Runner {
   }
 
   async scanDestination(id) {
-    const { backups } = await this.workers.run(
-      { op: 'scan', destination: this.#destination(id) },
-      { onEvent: (event) => event.type === 'hostKey' && this.saveHostKey(id, event.hostKey) },
-    );
+    const folders = [...new Set(this.store.backups({ destinationId: id }).map((b) => b.folder))];
+    const { backups } = await this.#work({ op: 'scan', destination: this.#destination(id), folders });
     return this.store.syncBackups(id, backups);
+  }
+
+  /** Lists the folders in a folder, or in the closest one above it that exists: at a destination, … */
+  browseDestination(id, folder) {
+    return this.#work({ op: 'browse', destination: this.#destination(id), folder });
+  }
+
+  /** … on a source, or without one on this Docker host. */
+  browseSource(id, folder) {
+    if (id) return this.#work({ op: 'browse', source: this.#source(id), folder });
+    return this.#work({ op: 'browse', source: { type: 'host' }, folder }, { mounts: [{ type: 'bind', source: '/', target: 'host' }] });
   }
 
   async deleteBackup(backup) {

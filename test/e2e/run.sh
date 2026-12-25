@@ -9,13 +9,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-all=(nfs nfs-files smb ssh ssh-files ssh-root interrupted)
+all=(nfs nfs-files smb ssh ssh-files ssh-root interrupted vps vps-files shares)
 groups=("${@:-${all[@]}}")
 root="${E2E_DIR:-/var/tmp/composure-e2e}"
 
 cleanup() { # group
   local name="composure-e2e-$1"
-  docker rm -fv "$name" "$name-servers" >/dev/null 2>&1 || true
+  docker rm -fv "$name" "$name-servers" "$name-vps" >/dev/null 2>&1 || true
   docker ps -aq --filter "label=com.docker.compose.project=$name-demo" | xargs -r docker rm -fv >/dev/null
   docker network rm "$name-demo_default" >/dev/null 2>&1 || true
   docker volume rm -f "$name-demo_db" "$name-data" >/dev/null
@@ -30,6 +30,13 @@ run_group() { # group number
   cleanup "$1"
   mkdir -p "$dir/nfs" "$dir/stacks/demo"
   sudo exportfs -o "rw,no_root_squash,no_subtree_check,insecure,fsid=$((4700 + $2))" "127.0.0.1:$dir/nfs"
+  if [[ $1 == vps* ]]; then
+    # Its project folders are at the same path as they would be here.
+    mkdir -p "$dir/vps"
+    docker run -d --privileged --name "$name-vps" -v "$dir/vps:$dir/stacks" composure-e2e-vps >/dev/null
+    until docker exec "$name-vps" docker info >/dev/null 2>&1; do sleep 0.3; done
+    docker save alpine:3.23 composure-e2e-servers | docker exec -i "$name-vps" docker load -q
+  fi
   docker run -d --name "$name-servers" -p "127.0.0.1:$ssh:22" -p "127.0.0.1:$smb:445" composure-e2e-servers >/dev/null
   E2E_DIR="$dir" E2E_NAME="$name" E2E_PORTS="$ports" node test/e2e/e2e.js "$1" || status=$?
   if [ $status != 0 ]; then
@@ -45,6 +52,7 @@ anonymous_volumes() { docker volume ls -q | grep -cE '^[0-9a-f]{64}$' || true; }
 if [ -z "${E2E_SKIP_BUILD:-}" ]; then
   docker build -q -t composure:e2e .
   docker build -q -t composure-e2e-servers -f test/e2e/servers.Dockerfile test/e2e
+  docker build -q -t composure-e2e-vps -f test/e2e/vps.Dockerfile test/e2e
 fi
 docker image inspect alpine:3.23 >/dev/null 2>&1 || docker pull -q alpine:3.23
 

@@ -47,6 +47,13 @@ export function statusIcon(status) {
   return svg;
 }
 
+export function folderIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  return build(svg, { viewBox: '0 0 16 16', class: 'folder-icon', 'aria-hidden': 'true' }, [
+    build(document.createElementNS(SVG_NS, 'path'), { d: 'M1.5 4.2c0-.7.5-1.2 1.2-1.2h3.1l1.6 1.7h5.9c.7 0 1.2.5 1.2 1.2v6c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2Z' }, []),
+  ]);
+}
+
 // ---------- Formatting ----------
 
 const intFmt = new Intl.NumberFormat('en');
@@ -83,6 +90,15 @@ export function fmtDuration(ms) {
   if (s < 60) return `${s} s`;
   if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
   return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+/** Where a destination or source is, or a folder in it. */
+export function location({ type, config: c }, folder = '') {
+  const path = [c.folder, folder].filter(Boolean).join('/');
+  if (type === 'local') return `${c.path}${path && `/${path}`}`;
+  if (type === 'nfs') return `${c.host}:${c.share}${path && `/${path}`}`;
+  if (type === 'smb') return `//${c.host}/${c.share}${path && `/${path}`}`;
+  return `${c.user}@${c.host}${c.port === 22 ? '' : `:${c.port}`}${path && `:${path}`}`;
 }
 
 // ---------- API ----------
@@ -190,6 +206,15 @@ export function field(label, control, hint) {
   control.id ||= id;
   if (hint) control.setAttribute('aria-describedby', `${id}-hint`);
   return h('div', { class: 'field' }, h('label', { for: control.id }, label), control, hint && h('p', { class: 'hint', id: `${id}-hint` }, hint));
+}
+
+/** The same for a text field with a "Browse…" button. */
+export function browseField(label, control, hint, browse) {
+  const el = field(label, control, hint);
+  const row = h('div', { class: 'with-button' });
+  control.replaceWith(row);
+  row.append(control, h('button', { type: 'button', class: 'btn', onclick: browse }, 'Browse…'));
+  return el;
 }
 
 export const input = (name, value, attrs = {}) => h('input', { type: 'text', name, value: value ?? '', autocomplete: 'off', spellcheck: 'false', ...attrs });

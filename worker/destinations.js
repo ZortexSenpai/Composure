@@ -1,18 +1,16 @@
-// Where backups go. NFS and SMB shares are mounted; other computers are reached
-// with rsync over SSH, using nothing but rsync so that restricted accounts work too.
+// Where backups go. NFS and SMB shares are mounted, like folders of the Docker host; other computers
+// are reached with rsync over SSH, using nothing but rsync so that restricted accounts work too.
 
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, statfs, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
-import { MANIFEST, backupPath, isBackupDir } from './names.js';
-import { finished } from './process.js';
+import { mkdir, mkdtemp, readFile, rm, statfs, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { directories, mountShare, requireInside, unmount } from './mounts.js';
+import { MANIFEST, MAX_DEPTH, backupPath, folderProblem, isBackupDir, joinPath } from './names.js';
 import { report } from './report.js';
 import { rsync } from './rsync.js';
-
-const joinPath = (...parts) => parts.filter(Boolean).join('/');
+import { retry } from './sources.js';
+import { SSH_HOST, sshAccess } from './ssh.js';
 
 function parseManifest(text) {
   try {
@@ -23,91 +21,63 @@ function parseManifest(text) {
   }
 }
 
-/** Reads <folder>/<dir>/manifest.json below a local directory. */
+/** Reads the manifests of the backups in one folder below a local directory, or without `only` in all of them. */
 async function readManifests(root, only) {
-  const list = (path) => readdir(path).catch((err) => {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return [];
-    throw err;
-  });
   const found = [];
-  for (const folder of only ? [only] : await list(root)) {
-    for (const dir of await list(join(root, folder))) {
-      if (!isBackupDir(folder, dir)) continue;
-      const text = await readFile(join(root, folder, dir, MANIFEST), 'utf8').catch((err) => {
-        if (err.code === 'ENOENT') return '';
-        throw err;
-      });
-      const manifest = parseManifest(text);
-      if (manifest) found.push({ folder, dir, manifest });
-    }
-  }
+  const visit = async (folder, depth) => {
+    const names = await directories(join(root, folder)).catch((err) => {
+      // The share may hold other things too, not all of them readable.
+      if (only === undefined && (err.code === 'EACCES' || err.code === 'EPERM')) return null;
+      throw err;
+    });
+    await Promise.all((names ?? []).map(async (name) => {
+      if (isBackupDir(name)) {
+        const text = await readFile(join(root, folder, name, MANIFEST), 'utf8').catch((err) => {
+          if (err.code === 'ENOENT') return '';
+          throw err;
+        });
+        const manifest = parseManifest(text);
+        if (manifest) found.push({ folder, dir: name, manifest });
+      } else if (only === undefined && depth < MAX_DEPTH && !folderProblem(name)) {
+        await visit(joinPath(folder, name), depth + 1);
+      }
+    }));
+  };
+  await visit(only ?? '', 0);
   return found;
 }
 
-// ---------- NFS and SMB ----------
+// ---------- NFS, SMB and folders of the Docker host ----------
 
-function mountArgs({ type, config, secrets }, credentialsFile) {
-  const custom = config.options ? config.options.split(',') : [];
-  if (type === 'nfs') {
-    // "soft": when the server goes away, fail instead of hanging forever with containers stopped.
-    // "retry=0": when it is away from the start, fail instead of trying for two minutes.
-    // "nolock": NFSv3 locking needs a daemon on the client, and backups do not lock anything.
-    const options = ['soft', 'timeo=300', 'retrans=3', 'retry=0', 'nolock', ...(config.version ? [`nfsvers=${config.version}`] : []), ...custom];
-    const host = config.host.includes(':') ? `[${config.host}]` : config.host;
-    return ['-t', 'nfs', '-o', options.join(','), `${host}:${config.share}`];
-  }
-  const options = [
-    secrets.password || config.user ? `credentials=${credentialsFile}` : 'guest',
-    ...(config.version ? [`vers=${config.version}`] : []),
-    'file_mode=0600', 'dir_mode=0700',
-    ...custom,
-  ];
-  return ['-t', 'cifs', '-o', options.join(','), `//${config.host}/${config.share}`];
-}
-
-class MountedShare {
+class MountedFolder {
   constructor(destination, root) {
     this.destination = destination;
     this.mountPoint = `${root}mnt/destination`;
-    this.credentialsFile = `${root}tmp/smb-credentials`;
     this.base = joinPath(this.mountPoint, destination.config.folder);
   }
 
   async open() {
-    const { type, config, secrets } = this.destination;
-    await mkdir(this.mountPoint, { recursive: true });
-    if (type === 'smb') {
-      const lines = [`username=${config.user ?? ''}`, `password=${secrets.password ?? ''}`];
-      if (config.domain) lines.push(`domain=${config.domain}`);
-      await writeFile(this.credentialsFile, `${lines.join('\n')}\n`, { mode: 0o600 });
-    }
-    const child = spawn('mount', [...mountArgs(this.destination, this.credentialsFile), this.mountPoint], {
-      env: { ...process.env, LC_ALL: 'C' },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    const { code, stderr } = await finished(child, 'mount');
-    await rm(this.credentialsFile, { force: true });
-    if (code !== 0) {
-      const lines = stderr.split('\n').filter((line) => line.trim() && !/^Refer to/.test(line));
-      // "mount: mounting … failed" only repeats what mount.nfs or mount.cifs has said before.
-      const detail = (lines.length > 1 ? lines.filter((line) => !/^mount: mounting/.test(line)) : lines).join('; ');
-      throw new Error(`Cannot mount the ${type.toUpperCase()} share: ${detail || `exit code ${code}`}`);
-    }
-    this.mounted = true;
+    // Docker has already mounted a local folder.
+    if (this.destination.type !== 'local') await mountShare(this.destination, this.mountPoint);
     await mkdir(this.base, { recursive: true });
   }
 
   async close() {
-    if (!this.mounted) return;
-    const child = spawn('umount', [this.mountPoint], { stdio: ['ignore', 'ignore', 'pipe'] });
-    const { code, stderr } = await finished(child, 'umount');
-    if (code !== 0) throw new Error(`Cannot unmount the share, so the backup may be incomplete: ${stderr.trim()}`);
+    if (this.destination.type !== 'local') await unmount(this.mountPoint);
+  }
+
+  /** Where a path can be read and written directly, or null. */
+  local(path) {
+    return join(this.base, path);
   }
 
   /** A local directory to write a new backup's archives to. */
-  async workDir(path, subfolders) {
-    for (const folder of ['', ...subfolders]) await mkdir(join(this.base, path, folder), { recursive: true, mode: 0o700 });
-    return join(this.base, path);
+  async workDir(folder, dir, subfolders) {
+    const parent = join(this.base, folder);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await requireInside(this.mountPoint, parent, folder);
+    for (const sub of ['', ...subfolders]) await mkdir(join(parent, dir, sub), { recursive: true, mode: 0o700 });
+    return join(parent, dir);
   }
 
   async upload() {}
@@ -135,8 +105,14 @@ class MountedShare {
     return join(this.base, path);
   }
 
+  /** The backups in one folder, or without it in all of them. */
   manifests(folder) {
     return readManifests(this.base, folder);
+  }
+
+  /** The names of the folders in a folder, or null if it does not exist. */
+  folders(folder) {
+    return directories(join(this.base, folder));
   }
 
   async remove(folder, dir) {
@@ -150,7 +126,7 @@ class MountedShare {
       await writeFile(file, name);
       if ((await readFile(file, 'utf8')) !== name) throw new Error('a test file came back with different content');
     } catch (err) {
-      throw new Error(`Connected, but cannot write to the share: ${err.message}`);
+      throw new Error(`Connected, but cannot write there: ${err.message}`);
     } finally {
       await rm(file, { force: true });
     }
@@ -161,88 +137,73 @@ class MountedShare {
 
 // ---------- Another computer over SSH ----------
 
-class RemoteComputer {
+// Matches what isBackupDir() accepts.
+const BACKUP_GLOB = '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]Z*';
+
+class RemoteFolder {
   constructor(destination, root) {
     this.destination = destination;
     this.staging = `${root}staging`;
-    this.sshDir = `${root}tmp/ssh`;
+    this.sshDir = `${root}tmp/ssh-destination`;
     this.base = destination.config.folder || '.';
     // Accounts other than root cannot set owners; rsync then keeps them in extended attributes.
     this.ownerArgs = destination.config.user === 'root' ? [] : ['-M--fake-super'];
   }
 
   #rsync(args, onProgress) {
-    const env = { SSH_ASKPASS_REQUIRE: 'force', SSH_ASKPASS: `${this.sshDir}/askpass`, COMPOSURE_SSH_PASSWORD: this.destination.secrets.password ?? '' };
-    return rsync(['--timeout=300', '-e', `ssh -F ${this.sshDir}/config`, ...args], { onProgress, env });
+    return rsync(['--timeout=300', '-e', `ssh ${this.ssh.args.join(' ')}`, ...args], { onProgress, env: this.ssh.env });
   }
 
   #remote(path = '') {
-    return `composure:${joinPath(this.base, path)}/`;
-  }
-
-  async #retry(action) {
-    for (const seconds of [10, 30, null]) {
-      try {
-        return await action();
-      } catch (err) {
-        if (!err.retry || seconds === null) throw err;
-        report.warning(`${err.message}. Trying again in ${seconds} seconds.`);
-        await sleep(seconds * 1000);
-      }
-    }
+    return `${SSH_HOST}:${joinPath(this.base, path)}/`;
   }
 
   async open() {
-    const { config, secrets } = this.destination;
-    await mkdir(this.sshDir, { recursive: true, mode: 0o700 });
-    const knownHosts = `${this.sshDir}/known_hosts`;
-    const password = config.auth === 'password';
-    await writeFile(knownHosts, config.hostKey ? `composure ${config.hostKey}\n` : '');
-    await writeFile(`${this.sshDir}/askpass`, '#!/bin/sh\nprintf "%s\\n" "$COMPOSURE_SSH_PASSWORD"\n', { mode: 0o700 });
-    if (!password) await writeFile(`${this.sshDir}/key`, `${secrets.privateKey.trim()}\n`, { mode: 0o600 });
-    const options = {
-      HostName: config.host,
-      Port: config.port,
-      User: config.user,
-      HostKeyAlias: 'composure',
-      UserKnownHostsFile: knownHosts,
-      GlobalKnownHostsFile: '/dev/null',
-      StrictHostKeyChecking: config.hostKey ? 'yes' : 'accept-new',
-      UpdateHostKeys: 'no',
-      ConnectTimeout: 20,
-      ServerAliveInterval: 15,
-      ServerAliveCountMax: 4,
-      ...(password
-        ? { PreferredAuthentications: 'password,keyboard-interactive', PubkeyAuthentication: 'no', NumberOfPasswordPrompts: 1 }
-        : { PreferredAuthentications: 'publickey', IdentityFile: `${this.sshDir}/key`, IdentitiesOnly: 'yes', BatchMode: 'yes' }),
-    };
-    await writeFile(`${this.sshDir}/config`, `Host composure\n${Object.entries(options).map(([k, v]) => `  ${k} ${v}\n`).join('')}`);
-
+    this.ssh = await sshAccess(this.sshDir, this.destination);
     // Creates the folder if needed, and proves that login and rsync work before any container stops.
     await mkdir(this.staging, { recursive: true, mode: 0o700 });
     const empty = await mkdtemp(`${this.staging}/empty-`);
     await this.#rsync(['-r', `${empty}/`, this.#remote()]);
-    if (!config.hostKey) {
-      const hostKey = (await readFile(knownHosts, 'utf8')).trim().split('\n')[0]?.split(' ').slice(1, 3).join(' ');
-      if (hostKey) report.send({ type: 'hostKey', hostKey });
-    }
+    const hostKey = await this.ssh.newHostKey();
+    if (hostKey) report.send({ type: 'hostKey', id: this.destination.id, hostKey });
   }
 
   async close() {}
 
-  async workDir(path, subfolders) {
+  local() {
+    return null;
+  }
+
+  /**
+   * Creates a folder below the base, and those above it one by one: rsync would replace symlinks
+   * to directories if they were sent as part of a tree.
+   */
+  async #makeFolder(folder, empty) {
+    const create = () => this.#rsync(['-r', `${empty}/`, this.#remote(folder)]);
+    try {
+      await create();
+    } catch (err) {
+      if (!err.missing || !folder.includes('/')) throw err;
+      await this.#makeFolder(dirname(folder), empty);
+      await create();
+    }
+  }
+
+  async workDir(folder, dir, subfolders) {
+    if (folder) await this.#makeFolder(folder, await mkdtemp(`${this.staging}/empty-`));
+    this.folder = folder;
     this.outbox = `${this.staging}/outbox`;
-    for (const folder of ['', ...subfolders]) await mkdir(join(this.outbox, path, folder), { recursive: true, mode: 0o700 });
-    return join(this.outbox, path);
+    for (const sub of ['', ...subfolders]) await mkdir(join(this.outbox, dir, sub), { recursive: true, mode: 0o700 });
+    return join(this.outbox, dir);
   }
 
   /** Sends the archives written to workDir(). Runs after the containers are back up. */
   async upload(onProgress) {
-    await this.#retry(() => this.#rsync(['-rt', '--omit-dir-times', '--partial', `${this.outbox}/`, this.#remote()], onProgress));
+    await retry(() => this.#rsync(['-rt', '--omit-dir-times', '--partial', `${this.outbox}/`, this.#remote(this.folder)], onProgress));
   }
 
   async publish(path, manifest) {
-    await writeFile(join(this.outbox, path, MANIFEST), manifest, { mode: 0o600 });
+    await writeFile(join(this.outbox, basename(path), MANIFEST), manifest, { mode: 0o600 });
     await this.upload();
   }
 
@@ -251,7 +212,7 @@ class RemoteComputer {
   }
 
   async copyOut(path, target, args, onProgress) {
-    return this.#retry(() => this.#rsync([...args, ...this.ownerArgs, this.#remote(path), `${target}/`], onProgress));
+    return retry(() => this.#rsync([...args, ...this.ownerArgs, this.#remote(path), `${target}/`], onProgress));
   }
 
   async download(path, files, onProgress) {
@@ -259,22 +220,39 @@ class RemoteComputer {
     await mkdir(inbox, { recursive: true, mode: 0o700 });
     const parents = [...new Set(files.filter((f) => f.includes('/')).map((f) => `/${f.split('/')[0]}/`))];
     const filters = [...parents, ...files.map((f) => `/${f}`)].map((f) => `--include=${f}`);
-    await this.#retry(() => this.#rsync(['-r', '--partial', ...filters, '--exclude=*', this.#remote(path), `${inbox}/`], onProgress));
+    await retry(() => this.#rsync(['-r', '--partial', ...filters, '--exclude=*', this.#remote(path), `${inbox}/`], onProgress));
     return inbox;
   }
 
   async manifests(folder) {
     const target = await mkdtemp(`${this.staging}/manifests-`);
-    const filters = folder ? [`/*/`, `/*/${MANIFEST}`] : ['/*/', '/*/*/', `/*/*/${MANIFEST}`];
+    const local = join(target, folder ?? '');
+    await mkdir(local, { recursive: true });
+    const filters = folder === undefined
+      ? [
+        // Neither into system folders, nor too deep, nor into the backups themselves.
+        '--exclude=[.#@$]*/', '--exclude=lost+found/', `--exclude=${'/*'.repeat(MAX_DEPTH + 2)}/`,
+        `--include=${BACKUP_GLOB}/${MANIFEST}`, `--exclude=${BACKUP_GLOB}/*`, '--include=*/',
+      ]
+      : [`--include=/${BACKUP_GLOB}/`, `--include=/*/${MANIFEST}`];
     try {
-      await this.#rsync(
-        ['-r', '--prune-empty-dirs', ...filters.map((f) => `--include=${f}`), '--exclude=*', this.#remote(folder ?? ''), `${target}/${folder ?? ''}`],
-      );
+      await this.#rsync(['-r', '--prune-empty-dirs', ...filters, '--exclude=*', this.#remote(folder), `${local}/`]);
     } catch (err) {
       if (err.missing) return []; // nothing has been backed up to this folder yet
-      throw err;
+      if (!(folder === undefined && err.onlyUnreadable)) throw err;
     }
     return readManifests(target, folder);
+  }
+
+  async folders(folder) {
+    const target = await mkdtemp(`${this.staging}/folders-`);
+    try {
+      await this.#rsync(['--dirs', '--include=*/', '--exclude=*', this.#remote(folder), `${target}/`]);
+    } catch (err) {
+      if (err.missing) return null;
+      throw err;
+    }
+    return directories(target);
   }
 
   async #removeEntry(parent, name) {
@@ -311,7 +289,7 @@ class RemoteComputer {
 }
 
 export const openDestination = async (destination, root) => {
-  const target = destination.type === 'ssh' ? new RemoteComputer(destination, root) : new MountedShare(destination, root);
+  const target = destination.type === 'ssh' ? new RemoteFolder(destination, root) : new MountedFolder(destination, root);
   await target.open();
   return target;
 };

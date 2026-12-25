@@ -1,6 +1,6 @@
 # Composure
 
-Backs up Docker Compose projects: the folder with the Compose file, and the Docker volumes. Backups go to an NFS share, an SMB share, or another computer with rsync over SSH, and everything is managed in a web UI.
+Backs up Docker Compose projects: the folder with the Compose file, and the Docker volumes. The projects can be on the same host, on another computer such as a VPS, or on a share. Backups go to an NFS or SMB share, to another computer with rsync over SSH, or to a local folder, and everything is managed in a web UI.
 
 It runs as one small container without npm dependencies, and keeps its settings in SQLite.
 
@@ -9,10 +9,12 @@ It runs as one small container without npm dependencies, and keeps its settings 
 ## Features
 
 - **Finds your projects.** Every Compose project on the host is listed with its folder and volumes. Projects without a backup are shown until you set one up.
+- **Backs up other computers too.** A VPS needs only SSH, rsync and its own Docker; nothing has to be installed or opened there. Its volumes are included, and its containers stopped, just like on the host.
 - **Consistent backups.** The project's containers stop while their data is read, and start again in the order of `depends_on`. Pausing them or leaving them running is possible too.
-- **Little downtime.** Containers stop only after the destination has been reached. For archives sent over SSH, they are running again before the upload starts.
+- **Little downtime.** Containers stop only after the destination has been reached. For archives sent over SSH, they are running again before the upload starts. From another computer, everything is copied first while they run, and after stopping them only what has changed.
 - **Two formats.** Compressed archives (`.tar.gz`), or plain files where unchanged files are shared between backups and take no extra space.
 - **Restore in the browser**, completely or just single volumes, in place or to another folder.
+- **One destination, many folders.** Set up a share or computer once, and browse its folders to choose where each project goes.
 - **Schedules and retention.** Daily, weekly, monthly or a cron expression, keeping the newest *n* backups.
 - **Survives the loss of the host.** Backups describe themselves: point a new installation at the destination, and it finds and restores them.
 
@@ -26,10 +28,33 @@ docker compose up -d --build
 
 Open http://localhost:8080, choose a password, add a destination, and set up a backup for each project.
 
-Composure needs only the Docker socket and a volume for its data. You do not have to mount your project folders or run it privileged: for every backup it starts a short-lived worker container that mounts exactly the folders and volumes it needs, read-only.
+Composure needs only the Docker socket and a volume for its data. You do not have to mount your project folders or run it privileged: for every backup it starts a short-lived worker container that mounts exactly the folders and volumes it needs, read-only. (**Browse…** mounts all folders of the host, read-only, to list their names.)
 
 > [!IMPORTANT]
 > Access to the Docker socket means full control over the host, so whoever can log in to Composure has that too. Set the password right after the first start (or with `ADMIN_PASSWORD`), and do not expose the port to the internet without HTTPS and further protection.
+
+## Sources
+
+Projects on the Docker host that Composure runs on need no source. For others, add one under **Sources**, and choose it when you set up the backup.
+
+| | Needs | Can back up |
+|---|---|---|
+| **Another computer (SSH)** | An SSH server and `rsync` 3.1.3 or newer, and a login as root or as a user with `sudo`. | Folders and volumes. Containers are stopped, paused or left running. |
+| **NFS, SMB** | A share that the Docker host may read; to restore, also write. For NFS, export it with `no_root_squash`, or files that only root may read cannot be backed up. | Folders. A share has no Docker, so stop the containers yourself if they write to the data. |
+
+**Example: from a VPS to a local folder.** Add the VPS as a source. Composure shows a command that allows its SSH key there. After **Test**, the page lists the Compose projects of the VPS. Then add a destination of the type *Folder on this host*, and set up a backup for each project.
+
+A user other than root needs **Use sudo** to read all files and volumes. sudo must work without a password for `rsync` and `docker`, for example with this line in `/etc/sudoers.d/composure` on the VPS:
+
+```
+admin ALL=(root) NOPASSWD: /usr/bin/rsync, /usr/bin/docker
+```
+
+This makes the user as powerful as root there, and so does access to Composure. Docker is used through the SSH connection; do not open its port.
+
+If the connection breaks while containers on the other computer are stopped, Composure keeps trying until it has started them again, also after a restart. The run stays active until then.
+
+Volumes that Docker itself mounts from elsewhere, such as NFS volumes, cannot be read on another computer. They are left out with a warning.
 
 ## Destinations
 
@@ -38,8 +63,11 @@ Composure needs only the Docker socket and a volume for its data. You do not hav
 | **NFS** | An export that the Docker host may mount. For plain files, export it with `no_root_squash` so that file owners can be kept. | Archives, plain files |
 | **SMB** | A share and a user who may write to it. | Archives |
 | **SSH** | `rsync` and an SSH server on the other computer. Log in with a key that Composure generates, a key of your own, or a password. | Archives, plain files |
+| **Folder on this host** | An existing folder. It is not created automatically: if its disk is not mounted, the backup fails instead of filling the system disk. A copy on the same disk as the original does not survive that disk. | Archives, plain files |
 
 NFS and SMB are mounted with the kernel of the Docker host. Any normal Linux host and Unraid can do that; Docker in rootless mode cannot.
+
+One destination serves any number of backups. Each one gets a folder of its own there: named after the backup, unless you choose another with **Browse…** or type a path like `docker/nextcloud`. New folders are created by the first backup. To be able to choose from a whole share, leave the folder of the destination itself empty.
 
 Over SSH, the host key is remembered on the first connection. If it changes later, Composure refuses to connect until you tell it to forget the old one.
 
@@ -49,8 +77,8 @@ With plain files over SSH and a user other than root, rsync stores owners and pe
 
 ```
 <destination folder>/
-  nextcloud/                        one folder per backup job
-    2026-12-24T02-00-00Z/           one per backup, in UTC
+  nextcloud/                        the folder you chose for this backup job
+    2026-12-24T02-00-00Z-1b9d6bcd/  one per backup: the time in UTC, and a code for the job
       manifest.json                 contents, sizes and checksums
       project.tar.gz                the project folder
       volumes/nextcloud_db.tar.gz   one per volume
@@ -67,9 +95,11 @@ Backups contain everything in the project folder, including `.env` files with pa
 
 Choose **Restore…** next to a backup. Archives are checked against their checksums first. Then the containers stop, the contents of the selected folders and volumes are replaced, and the containers start again. Files that the backup excludes stay untouched.
 
+A backup goes back to where it was made. With **Restore to**, it can also go to this Docker host or another source, for example to move a project from a VPS to your home server.
+
 ![Restore](docs/restore.png)
 
-**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. After restoring a project, start it with `docker compose up -d` in its folder.
+**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. It searches up to six folders deep, and skips system folders such as `#recycle` and `.snapshots`. After restoring a project, start it with `docker compose up -d` in its folder.
 
 **Without Composure**, archives are ordinary tar files. In the folder of the backup, run as root:
 
@@ -104,6 +134,7 @@ Good to know:
 - Backups that were due while Composure was not running are skipped, so that starting it never stops containers unexpectedly.
 - If Composure is stopped or killed during a backup, it starts the stopped containers again, at the latest when it is back.
 - Archives for SSH destinations are first written to Docker's storage on the host, so there must be enough free space for one compressed backup.
+- Archives of data from another computer need space there for an uncompressed copy too, and all data is transferred every time. Plain files on NFS or in a local folder need neither: only what has changed since the last backup is transferred.
 
 ## Development
 

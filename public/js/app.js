@@ -2,8 +2,8 @@
 
 import { activityPage, runPage } from './activity.js';
 import { backupsPage, jobPage } from './backups.js';
-import { destinationForm, destinationPage, destinationsPage } from './destinations.js';
 import { jobForm } from './job-form.js';
+import { placeForm, placePage, placesPage } from './places.js';
 import { loginPage, settingsPage } from './settings.js';
 import { api, h } from './util.js';
 
@@ -11,13 +11,16 @@ import { api, h } from './util.js';
 // something changed; forms are drawn once, so that nobody loses what they typed.
 const ROUTES = [
   [/^$/, backupsPage],
-  [/^jobs\/new(?:\?project=(.*))?$/, (project) => jobForm({ project: project && decodeURIComponent(project) })],
+  [/^jobs\/new(?:\?(.*))?$/, (query) => {
+    const params = new URLSearchParams(query);
+    return jobForm({ project: params.get('project'), sourceId: Number(params.get('source')) || null });
+  }],
   [/^jobs\/(\d+)$/, (id) => jobPage(Number(id))],
   [/^jobs\/(\d+)\/edit$/, (id) => jobForm({ id: Number(id) })],
-  [/^destinations$/, destinationsPage],
-  [/^destinations\/new$/, () => destinationForm({})],
-  [/^destinations\/(\d+)$/, (id) => destinationPage(Number(id))],
-  [/^destinations\/(\d+)\/edit$/, (id) => destinationForm({ id: Number(id) })],
+  [/^(source|destination)s$/, placesPage],
+  [/^(source|destination)s\/new$/, (role) => placeForm(role)],
+  [/^(source|destination)s\/(\d+)$/, (role, id) => placePage(role, Number(id))],
+  [/^(source|destination)s\/(\d+)\/edit$/, (role, id) => placeForm(role, Number(id))],
   [/^activity$/, activityPage],
   [/^runs\/(\d+)$/, (id) => runPage(Number(id))],
   [/^settings$/, settingsPage],

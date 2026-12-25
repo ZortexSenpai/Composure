@@ -140,7 +140,7 @@ describe('destinations', () => {
   test('the host key is forgotten when the address changes or on request', async () => {
     const ssh = { type: 'ssh', name: 'Host key', host: 'a.lan', user: 'backup', folder: '/b', auth: 'password', password: 'secret' };
     const { body } = await call('POST', '/api/destinations', ssh);
-    const saveKey = () => composure.runner.saveHostKey(body.id, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhEuMlwrPlw3WTrbKU8g');
+    const saveKey = () => composure.store.saveHostKey(body.id, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhEuMlwrPlw3WTrbKU8g');
     saveKey();
     const kept = await call('PUT', `/api/destinations/${body.id}`, ssh);
     assert.match(kept.body.fingerprint, /^SHA256:/);
@@ -188,6 +188,29 @@ describe('jobs', () => {
     assert.equal((await call('GET', `/api/runs/999`)).status, 404);
   });
 
+  test('each have a folder of their own at the destination', async () => {
+    const { body: other } = await call('POST', '/api/destinations', { type: 'nfs', name: 'Other', host: 'nas', share: '/y' });
+    const { body: first } = await call('POST', '/api/jobs', job({ name: 'One', folder: '/Docker\\Büro & Co//one/' }));
+    assert.equal(first.folder, 'Docker/Büro & Co/one');
+    const taken = await call('POST', '/api/jobs', job({ name: 'Two', folder: 'docker/büro & co/ONE' }));
+    assert.equal(taken.status, 400);
+    assert.match(taken.body.error, /already used by the backup "One".*like "docker\/büro & co\/two"/);
+    await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One', folder: 'all' }));
+    assert.match((await call('POST', '/api/jobs', job({ name: 'Two', folder: 'all' }))).body.error, /like "all\/two"/);
+    await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One', folder: first.folder }));
+    const elsewhere = await call('POST', '/api/jobs', job({ name: 'Two', folder: first.folder, destinationId: other.id }));
+    assert.equal(elsewhere.status, 200, elsewhere.body.error);
+    const top = await call('PUT', `/api/jobs/${elsewhere.body.id}`, job({ name: 'Two', folder: '' }));
+    assert.equal(top.body.folder, '');
+    assert.equal((await call('PUT', `/api/jobs/${first.id}`, job({ name: 'One' }))).body.folder, first.folder, 'kept when not sent');
+    for (const folder of ['../x', 'a/../../b', '.zfs/x', 'a*', 'a/2026-12-24T02-00-00Z']) {
+      assert.equal((await call('POST', '/api/jobs', job({ name: 'Bad', folder }))).status, 400, folder);
+      assert.equal((await call('GET', `/api/destinations/${other.id}/folders?folder=${encodeURIComponent(folder)}`)).status, 400, folder);
+    }
+    assert.equal((await call('GET', '/api/destinations/999/folders')).status, 404);
+    for (const { id } of [first, elsewhere.body]) await call('DELETE', `/api/jobs/${id}`);
+  });
+
   test('are checked', async () => {
     const { body: smb } = await call('POST', '/api/destinations', { type: 'smb', name: 'SMB', host: 'nas', share: 'x' });
     const bad = [
@@ -197,6 +220,89 @@ describe('jobs', () => {
       job({ destinationId: smb.id, format: 'files' }),
     ];
     for (const body of bad) assert.equal((await call('POST', '/api/jobs', body)).status, 400, JSON.stringify(body));
+  });
+
+  test('sources: a VPS, or a share without Docker', async () => {
+    const ssh = { type: 'ssh', name: 'VPS', host: 'vps.example', user: 'admin', auth: 'password', password: 'hush hush', sudo: 'yes' };
+    const { body: vps, status } = await call('POST', '/api/sources', ssh);
+    assert.equal(status, 200, vps.error);
+    assert.deepEqual([vps.config.sudo, vps.config.folder], [true, undefined]);
+    const { body: nas } = await call('POST', '/api/sources', { type: 'nfs', name: 'Stacks', host: 'nas', share: '/x' });
+    const { body: state } = await call('GET', '/api/state');
+    assert.deepEqual(state.sources.map((s) => s.name), ['Stacks', 'VPS']);
+    assert.ok(!state.destinations.some((d) => d.name === 'VPS') && !JSON.stringify(state).includes('hush'));
+    assert.equal((await call('GET', `/api/destinations/${vps.id}/folders`)).status, 404);
+    assert.equal((await call('POST', '/api/sources', { type: 'local', name: 'Local', path: '/x' })).status, 400);
+    assert.equal((await call('POST', '/api/jobs', job({ destinationId: vps.id }))).status, 400);
+
+    const { body: saved } = await call('POST', '/api/jobs', job({ sourceId: vps.id }));
+    assert.equal(saved.sourceId, vps.id);
+    assert.match((await call('DELETE', `/api/sources/${vps.id}`)).body.error, /still used by "Nextcloud"/);
+    const folders = { name: 'Share', sourceId: nas.id, project: null, volumeMode: 'selected', containers: 'keep' };
+    const { body: share } = await call('POST', '/api/jobs', job({ ...folders, path: 'my\\stacks//app/' }));
+    assert.equal(share.path, '/my/stacks/app');
+    assert.equal((await call('PUT', `/api/jobs/${share.id}`, job({ ...folders, path: '/sub' }))).status, 200);
+    const bad = [
+      job({ ...folders, containers: 'stop' }), job({ ...folders, volumes: ['x'] }), job({ ...folders, project: 'x' }), job({ ...folders, path: '../x' }),
+      job({ sourceId: 999 }), job({ sourceId: destinationId }), job({ sourceId: vps.id, path: '/' }), job({ sourceId: vps.id, path: 'relative' }),
+      job({ sourceId: vps.id, path: '/a*' }), job({ sourceId: vps.id, path: '/a\nb' }),
+    ];
+    for (const body of bad) assert.equal((await call('POST', '/api/jobs', { ...body, name: 'Bad' })).status, 400, JSON.stringify(body));
+    for (const { id } of [saved, share]) await call('DELETE', `/api/jobs/${id}`);
+    assert.equal((await call('DELETE', `/api/sources/${vps.id}`)).status, 200);
+  });
+
+  test('backups are never stored inside the folders they are made of', async () => {
+    const { body: disk } = await call('POST', '/api/destinations', { type: 'local', name: 'Disk', path: '/opt/stacks/nextcloud/backups/' });
+    assert.equal(disk.config.path, '/opt/stacks/nextcloud/backups');
+    const { body: export_ } = await call('POST', '/api/sources', { type: 'nfs', name: 'Export', host: 'NAS', share: '/x' });
+    const folders = { project: null, volumeMode: 'selected', containers: 'keep' };
+    for (const body of [
+      job({ destinationId: disk.id }), job({ destinationId: disk.id, path: '/other', extraPaths: ['/opt'] }),
+      job({ ...folders, sourceId: export_.id, path: '/' }), job({ ...folders, sourceId: export_.id, path: '/nextcloud' }),
+    ]) assert.match((await call('POST', '/api/jobs', body)).body.error ?? '', /stored inside a folder/, JSON.stringify(body));
+    const { body: fine } = await call('POST', '/api/jobs', job({ destinationId: disk.id, path: '/opt/stacks/nextcloud2' }));
+    assert.ok(fine.id, fine.error);
+    const { body: moved } = await call('PUT', `/api/destinations/${disk.id}`, { name: 'Disk', path: '/opt/stacks/nextcloud2/b' });
+    assert.match(moved.error, /would be stored inside/);
+    await call('DELETE', `/api/jobs/${fine.id}`);
+  });
+
+  test('a backup goes back to where it came from, unless another place is chosen', async () => {
+    const { store, runner } = composure;
+    const { body: vps } = await call('POST', '/api/sources', { type: 'ssh', name: 'Origin', host: 'origin', user: 'root', auth: 'password', password: 'p' });
+    const { body: disk } = await call('POST', '/api/destinations', { type: 'local', name: 'Backups', path: '/srv/backups' });
+    const { body: saved } = await call('POST', '/api/jobs', job({ name: 'Restore', sourceId: vps.id, destinationId: disk.id }));
+    const backup = (dir, source) => ({
+      folder: 'restore', dir,
+      manifest: {
+        composure: 1, jobUid: store.job(saved.id).uid, jobName: 'Restore', createdAt: '2026-12-24T02:00:00Z', bytes: 1, format: 'archive', excludes: [], source,
+        parts: [{ kind: 'project', file: 'project.tar.gz', path: '/srv/app' }, { kind: 'volume', file: 'volumes/db.tar.gz', name: 'db' }],
+      },
+    });
+    store.setJobBackups(store.job(saved.id), [
+      backup('2026-12-24T02-00-00Z-00000001', { name: 'Origin', type: 'ssh', host: 'origin' }),
+      backup('2026-12-23T02-00-00Z-00000001', { name: 'Gone', type: 'ssh', host: 'gone' }),
+      backup('2026-12-22T02-00-00Z-00000001', null),
+    ]);
+    const { body: backups } = await call('GET', `/api/backups?job=${saved.id}`);
+    const by = (name) => backups.find((b) => (b.source?.name ?? null) === name);
+    assert.deepEqual([by('Origin').sourceId, by('Gone').sourceId, by(null).sourceId], [vps.id, undefined, null]);
+
+    const started = [];
+    const { startRestore } = runner;
+    runner.startRestore = (_, params) => started.push(params.sourceId);
+    const files = ['project.tar.gz'];
+    const restore = (b, extra) => call('POST', `/api/backups/${b.id}/restore`, { files, ...extra });
+    await restore(by('Origin'));
+    await restore(by('Origin'), { sourceId: null });
+    await restore(by(null));
+    assert.deepEqual(started, [vps.id, null, null]);
+    assert.match((await restore(by('Gone'))).body.error, /Choose where to restore to/);
+    assert.match((await restore(by(null), { path: '/srv' })).body.error, /"\/srv" contains the destination "Backups"/);
+    assert.equal(started.length, 3);
+    runner.startRestore = startRestore;
+    await call('DELETE', `/api/jobs/${saved.id}`);
   });
 
   test('missing Docker is reported instead of failing', async () => {

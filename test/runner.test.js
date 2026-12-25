@@ -9,6 +9,7 @@ import { Runner } from '../server/runner.js';
 import { Scheduler } from '../server/scheduler.js';
 import { Store } from '../server/store.js';
 import { Cancelled } from '../server/worker.js';
+import { dirName } from '../worker/names.js';
 
 const COMPOSE = 'com.docker.compose';
 let store;
@@ -34,6 +35,8 @@ const docker = {
     calls.push(`start ${id}`);
   },
 };
+let remote; // stands in for Docker on a source
+const hosts = { use: async (sourceId, action) => action(sourceId ? remote : docker) };
 const workers = {
   ownContainer: async () => ({ Id: 'composure' }),
   removeStale: async () => calls.push('remove stale workers'),
@@ -69,7 +72,7 @@ beforeEach(async () => {
   workerJobs = [];
   containers = [container('web', 'db:service_healthy:false'), container('db')];
   work = goodBackup;
-  runner = new Runner({ store, docker, workers, version: '1' });
+  runner = new Runner({ store, hosts, workers, version: '1', retryDelay: 20 });
   const destinationId = store.saveDestination(null, { name: 'NAS', type: 'nfs', config: { host: 'nas' }, secrets: { password: 'p' } });
   job = store.job(store.saveJob(null, {
     name: 'App', folder: 'app', project: 'app', path: '/opt/app', extraPaths: [], volumeMode: 'project', volumes: [],
@@ -195,23 +198,193 @@ test('cancelling starts the containers again and removes the incomplete backup',
   assert.equal(run.leftover, 0);
 });
 
+test('an incomplete backup is remembered with its folder, even if the job gets another one', async () => {
+  work = async (input, emit) => {
+    await emit('ready');
+    throw new Error('The connection was lost');
+  };
+  const failed = await ended(runner.startBackup(job));
+  assert.equal(failed.leftover, 1);
+  store.saveJob(job.id, { ...job, folder: 'docker/app' });
+  const leftover = { folder: 'app', dir: failed.dir };
+  work = async (input, emit) => ({ ...(await goodBackup(input, emit)), leftovers: input.leftovers });
+  await ended(runner.startBackup(job));
+  assert.deepEqual(workerJobs.at(-1).leftovers, [leftover]);
+  assert.equal(workerJobs.at(-1).folder, 'docker/app');
+  assert.equal(store.run(failed.id).leftover, 1, 'it could not be deleted');
+  work = goodBackup;
+  await ended(runner.startBackup(job));
+  assert.equal(store.run(failed.id).leftover, 0);
+});
+
+test('jobs that share a folder never write to the same directory', async () => {
+  // As with two hosts that back up the same project to one NAS at the same time.
+  const twin = store.job(store.saveJob(null, { ...job, name: 'Twin' }));
+  const dirs = [job, twin].map(({ uid }) => dirName(new Date(0), uid));
+  assert.notEqual(dirs[0], dirs[1]);
+  const run = await ended(runner.startBackup(job));
+  assert.ok(run.dir.endsWith(`-${job.uid.slice(0, 8)}`), run.dir);
+});
+
 test('after a crash, stopped containers start again, except on half-restored data', async () => {
   const crashed = (columns) => {
     const id = store.createRun({ jobId: job.id, destinationId: job.destinationId, name: 'App', kind: 'backup', trigger: 'manual' });
     store.updateRun(id, { status: 'running', containers: [{ id: 'db', name: 'db', mode: 'stop', waitFor: [] }], ...columns });
     return id;
   };
-  const backup = crashed({ dir: '2026-12-24T03-00-00Z', leftover: 1 });
+  const backup = crashed({ folder: 'old/app', dir: '2026-12-24T03-00-00Z', leftover: 1 });
   const touched = crashed({ kind: 'restore', touched: 1 });
   const queued = store.createRun({ jobId: job.id, destinationId: job.destinationId, name: 'App', kind: 'backup', trigger: 'schedule' });
   work = async (input, emit) => (input.op === 'delete' ? {} : goodBackup(input, emit));
-  await new Runner({ store, docker, workers, version: '1' }).recover();
+  await new Runner({ store, hosts, workers, version: '1', retryDelay: 20 }).recover();
   assert.equal(calls[0], 'remove stale workers');
   assert.equal(calls.filter((c) => c === 'start db').length >= 1, true);
   assert.equal(store.run(backup).status, 'failed');
   assert.match(store.run(touched).error, /left stopped: db/);
   while (store.run(queued).status !== 'success') await sleep(5);
   assert.equal(store.run(backup).leftover, 0);
+  assert.equal(workerJobs.find((input) => input.op === 'delete').folder, 'old/app');
+});
+
+/** Moves the job to a source, whose Docker can be made unreachable. */
+const moveToSource = (extra = {}) => {
+  let reachable = true;
+  const answer = (action) => async (...args) => {
+    if (!reachable) throw Object.assign(new Error('Cannot reach Docker on "VPS"'), { unreachable: true });
+    return action(...args);
+  };
+  const remoteCalls = [];
+  const note = (what) => answer((id) => remoteCalls.push(`${what} ${id}`));
+  remote = {
+    containers: answer(async () => [container('web', 'db:service_healthy:false'), container('db')]),
+    volumes: answer(async () => [{ Name: 'app_db', Mountpoint: '/var/lib/docker/volumes/app_db/_data', Labels: { [`${COMPOSE}.project`]: 'app' } }, ...(extra.volumes ?? [])]),
+    info: answer(async () => ({ Name: 'vps' })),
+    inspect: answer(docker.inspect),
+    createVolume: answer(async (name) => ({ Name: name, Mountpoint: `/volumes/${name}` })),
+    stop: note('stop'), start: note('start'),
+  };
+  const sourceId = store.saveDestination(null, { role: 'source', name: 'VPS', type: 'ssh', config: { host: 'vps' }, secrets: { password: 'q' } });
+  store.saveJob(job.id, { ...job, sourceId, ...extra.job });
+  return { sourceId, remoteCalls, connect: (on) => (reachable = on) };
+};
+const until = async (condition) => {
+  for (let i = 0; i < 200; i += 1, await sleep(5)) if (condition()) return;
+  throw new Error('timed out');
+};
+
+test('a source: its containers are stopped, its folders and volumes copied, and this host is left alone', async () => {
+  const { sourceId, remoteCalls } = moveToSource();
+  const run = await ended(runner.startBackup(store.job(job.id)));
+  assert.equal(run.status, 'success', run.error);
+  assert.deepEqual(remoteCalls, ['stop web', 'stop db', 'start db', 'start web']);
+  assert.deepEqual(calls, ['proceed']);
+  const [input] = workerJobs;
+  assert.deepEqual(input.parts.map((p) => p.from), ['/opt/app', '/var/lib/docker/volumes/app_db/_data']);
+  assert.deepEqual([input.source.id, input.source.secrets.password, input.destination.secrets.password], [sourceId, 'q', 'p']);
+  assert.deepEqual(input.manifest.source, { name: 'VPS', type: 'ssh', host: 'vps', share: undefined });
+  assert.ok(!JSON.stringify(input.manifest).includes('"q"'));
+});
+
+test('a source: volumes that are mounted from elsewhere are not backed up as empty folders', async () => {
+  const volumes = [{ Name: 'app_nfs', Mountpoint: '/x', Options: { type: 'nfs', device: ':/export' }, Labels: { [`${COMPOSE}.project`]: 'app' } }];
+  moveToSource({ volumes });
+  const run = await ended(runner.startBackup(store.job(job.id)));
+  assert.equal(run.status, 'warning');
+  assert.match(store.log(run.id).find((l) => l.level === 'warning').message, /"app_nfs" is not stored on that computer.*not backed up/);
+  store.saveJob(job.id, { ...store.job(job.id), volumeMode: 'selected', volumes: ['app_nfs'] });
+  assert.equal((await ended(runner.startBackup(store.job(job.id)))).status, 'failed');
+});
+
+test('a source that is chosen while the run is waiting is the one whose containers are stopped', async () => {
+  let finish;
+  work = async (input, emit) => {
+    if (input.manifest.jobName === 'First') await new Promise((resolve) => (finish = resolve));
+    return goodBackup(input, emit);
+  };
+  runner.startBackup(store.job(store.saveJob(null, { ...job, name: 'First', folder: 'first', containers: 'keep' })));
+  const id = runner.startBackup(job);
+  const { remoteCalls } = moveToSource();
+  await until(() => finish);
+  calls = [];
+  finish();
+  assert.equal((await ended(id)).status, 'success');
+  assert.deepEqual(remoteCalls, ['stop web', 'stop db', 'start db', 'start web']);
+  assert.ok(!calls.includes('stop db'));
+});
+
+test('a source: folders alone need no Docker', async () => {
+  const { connect } = moveToSource({ job: { project: null, volumeMode: 'selected', containers: 'keep' } });
+  connect(false);
+  assert.equal((await ended(runner.startBackup(store.job(job.id)))).status, 'success');
+});
+
+test('a source that is lost while its containers are stopped: they start once it is back, and other runs go on', async () => {
+  const { remoteCalls, connect } = moveToSource();
+  const other = store.job(store.saveJob(null, { ...job, name: 'Other', folder: 'other', sourceId: null }));
+  work = async (input, emit) => {
+    if (input.source) {
+      await emit('ready');
+      connect(false);
+      throw new Error('Connection lost');
+    }
+    return goodBackup(input, emit);
+  };
+  const id = runner.startBackup(store.job(job.id));
+  assert.equal((await ended(runner.startBackup(other))).status, 'success');
+  assert.equal(store.run(id).status, 'running');
+  assert.throws(() => runner.startBackup(store.job(job.id)), /already/);
+  assert.match(store.log(id).at(-1).message, /still stopped: db and web\. Composure keeps trying/);
+  connect(true);
+  await until(() => store.run(id).status !== 'running');
+  assert.deepEqual(remoteCalls.slice(-2), ['start db', 'start web']);
+  assert.deepEqual([store.run(id).status, store.run(id).error, store.run(id).containers], ['failed', 'Connection lost.', null]);
+});
+
+test('waiting for a lost source can be cancelled, and goes on after a restart', async () => {
+  const { remoteCalls, connect } = moveToSource();
+  work = async (input, emit) => {
+    await emit('ready');
+    connect(false);
+    return { backups: [], leftovers: [] };
+  };
+  const lose = async () => {
+    connect(true);
+    const id = runner.startBackup(store.job(job.id));
+    await until(() => runner.waiting.has(id));
+    return id;
+  };
+  const cancelled = await lose();
+  runner.cancel(cancelled);
+  await until(() => store.run(cancelled).status !== 'running');
+  assert.match(store.run(cancelled).error, /Could not start again: db and web/);
+
+  const id = await lose();
+  await runner.stop();
+  assert.equal(store.run(id).status, 'running');
+  connect(true);
+  remoteCalls.length = 0;
+  runner = new Runner({ store, hosts, workers, version: '1', retryDelay: 20 });
+  await runner.recover();
+  assert.deepEqual(remoteCalls, ['start db', 'start web']);
+  assert.equal(store.run(id).status, 'failed');
+});
+
+test('a restore goes to the chosen place only', async () => {
+  const { sourceId, remoteCalls } = moveToSource();
+  await ended(runner.startBackup(store.job(job.id)));
+  const [backup] = store.backups({ jobId: job.id });
+  const files = backup.manifest.parts.map((p) => p.file);
+  work = (_, emit) => emit('ready');
+  for (const target of [sourceId, null]) {
+    calls = [];
+    remoteCalls.length = 0;
+    const run = await ended(runner.startRestore(backup, { files, path: null, sourceId: target }));
+    assert.notEqual(run.status, 'failed', run.error);
+    const input = workerJobs.at(-1);
+    assert.deepEqual(input.parts.map((p) => p.to), target ? ['/opt/app', '/var/lib/docker/volumes/app_db/_data'] : [undefined, undefined]);
+    assert.equal(input.source?.id, target ?? undefined);
+    assert.deepEqual([remoteCalls.length > 0, calls.includes('stop db')], [Boolean(target), !target]);
+  }
 });
 
 test('the scheduler starts due jobs once and skips the past', async () => {

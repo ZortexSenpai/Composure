@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { excludeMatcher, excludeProblem, rsyncExcludes } from '../worker/excludes.js';
-import { checkSpace, clear, listFiles, pack, sha256, unpack } from '../worker/files.js';
-import { backupPath, dirName, slug } from '../worker/names.js';
+import { checkSpace, clear, distrustRecent, listFiles, pack, sha256, unpack } from '../worker/files.js';
+import { backupPath, dirName, folderProblem, slug } from '../worker/names.js';
 
 const temp = mkdtempSync(join(tmpdir(), 'composure-files-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
@@ -36,16 +36,27 @@ const members = (archive) => execFileSync('tar', ['-tzf', archive], { encoding: 
 
 describe('names', () => {
   test('are safe on every file system', () => {
-    assert.equal(dirName(new Date('2026-12-24T03:04:05.678Z')), '2026-12-24T03-04-05Z');
+    assert.equal(dirName(new Date('2026-12-24T03:04:05.678Z'), '1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed'), '2026-12-24T03-04-05Z-1b9d6bcd');
     assert.equal(slug('Nextcloud (Büro) / test'), 'nextcloud-buro-test');
     assert.equal(slug('…'), 'backup');
     assert.ok(slug('x'.repeat(200)).length <= 63);
   });
 
   test('only backup directories can be deleted', () => {
-    assert.equal(backupPath('app', '2026-12-24T03-04-05Z'), 'app/2026-12-24T03-04-05Z');
-    for (const [f, d] of [['', '2026-12-24T03-04-05Z'], ['..', '2026-12-24T03-04-05Z'], ['app', ''], ['app', '.'], ['app', '../x'], ['app', '*'], ['a/b', '2026-12-24T03-04-05Z']]) {
-      assert.throws(() => backupPath(f, d), /not a backup directory/);
+    const dir = '2026-12-24T03-04-05Z-1b9d6bcd';
+    assert.equal(backupPath('app', dir), `app/${dir}`);
+    assert.equal(backupPath('Büro & Co/app', dir), `Büro & Co/app/${dir}`);
+    assert.equal(backupPath('', dir), dir);
+    assert.equal(backupPath('app', '2026-12-24T03-04-05Z'), 'app/2026-12-24T03-04-05Z', 'as named by the first version');
+    for (const [f, d] of [['..', dir], ['a/../..', dir], ['/etc', dir], ['a//b', dir], ['a*', dir], ['app', ''], ['app', '.'], ['app', '../x'], ['app', '*'], ['app', `${dir}/x`], ['', '']]) {
+      assert.throws(() => backupPath(f, d), /not a backup directory/, `${f} ${d}`);
+    }
+  });
+
+  test('folders for backups are not system folders, backups or too deep', () => {
+    for (const good of ['', 'app', 'Docker Backups/Büro (alt)', "it's & more/5$", 'a/b/c/d/e/f']) assert.equal(folderProblem(good), null, good);
+    for (const bad of ['a/b/c/d/e/f/g', '.snapshots/app', '#recycle', '@eaDir', '$RECYCLE.BIN', 'a:b', 'a\nb', 'a[1]', 'x/2026-12-24T03-04-05Z-1b9d6bcd']) {
+      assert.match(folderProblem(bad), /must not/, bad);
     }
   });
 });
@@ -162,6 +173,21 @@ test('clearing keeps excluded files and does not follow links', () => {
   assert.deepEqual(listed(root).paths, ['.', './media', './media/film', './sub', './sub/media', './sub/media/x']);
   assert.ok(existsSync(join(outside, 'precious')));
   assert.throws(() => lstatSync(join(root, 'link')), /ENOENT/);
+});
+
+test('recently written files of a copy are compared again, without touching older backups', () => {
+  const root = folder({ 'old/a': 'a', 'new/b': 'b', 'new/shared': 's' });
+  linkSync(join(root, 'new/shared'), join(root, 'previous'));
+  utimesSync(join(root, 'old/a'), 1000, 1000);
+  symlinkSync('/nowhere', join(root, 'link'));
+  const copy = join(root, 'new');
+  distrustRecent(copy);
+  distrustRecent(join(root, 'old'));
+  assert.equal(statSync(join(copy, 'b')).mtimeMs, 0);
+  assert.equal(readFileSync(join(copy, 'b'), 'utf8'), 'b');
+  assert.ok(!existsSync(join(copy, 'shared')), 'copied again');
+  assert.ok(Date.now() - statSync(join(root, 'previous')).mtimeMs < 60_000);
+  assert.equal(statSync(join(root, 'old/a')).mtimeMs, 1_000_000);
 });
 
 test('a restore that does not fit is refused', () => {

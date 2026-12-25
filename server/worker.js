@@ -1,5 +1,6 @@
 // Starts worker containers. Each one gets exactly the mounts it needs, and is removed afterwards.
 
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { DockerError } from './docker.js';
@@ -60,14 +61,16 @@ export class Workers {
 
   /**
    * Runs one worker job and resolves to its result.
-   * @param {object} job passed to worker/index.js
-   * @param {{sources?: Array<{type: 'bind'|'volume', source: string, target: string}>, writable?: boolean,
+   * @param {object} job passed to worker/index.js. A local folder as its destination is mounted here.
+   * @param {{mounts?: Array<{type: 'bind'|'volume', source: string, target: string}>, writable?: boolean,
    *   onEvent?: (event: object, control: {proceed: () => Promise<void>}) => unknown, signal?: AbortSignal}} options
    */
-  async run(job, { sources = [], writable = false, onEvent = () => {}, signal } = {}) {
+  async run(job, { mounts = [], writable = false, onEvent = () => {}, signal } = {}) {
     signal?.throwIfAborted();
-    const mountsShare = job.destination.type !== 'ssh';
-    const { Id: id } = await this.docker.create(`composure-${job.op}-${Date.now().toString(36)}`, {
+    const mountsShare = [job.source, job.destination].some((place) => ['nfs', 'smb'].includes(place?.type));
+    const bind = (Source, Target, isWritable) => ({ Type: 'bind', Source, Target, ReadOnly: !isWritable, BindOptions: { CreateMountpoint: false } });
+    const local = job.destination?.type === 'local' ? job.destination.config.path : null;
+    const { Id: id } = await this.docker.create(`composure-${job.op}-${randomBytes(5).toString('hex')}`, {
       Image: await this.#ownImage(),
       Entrypoint: ['node', '/app/worker/index.js'],
       Cmd: [],
@@ -83,14 +86,20 @@ export class Workers {
         // Mounting a share needs these; SELinux labels would block reading other containers' files.
         CapAdd: mountsShare ? ['SYS_ADMIN', 'DAC_READ_SEARCH'] : [],
         SecurityOpt: ['label=disable', ...(mountsShare ? ['apparmor=unconfined'] : [])],
-        Mounts: sources.map(({ type, source, target }) => ({
-          Type: type,
-          Source: source,
-          Target: `/${target}`,
-          ReadOnly: !writable,
-          ...(type === 'volume' ? { VolumeOptions: { NoCopy: true } } : { BindOptions: { CreateMountpoint: writable } }),
-        })),
+        Mounts: [
+          ...mounts.map(({ type, source, target }) =>
+            type === 'volume'
+              ? { Type: type, Source: source, Target: `/${target}`, ReadOnly: !writable, VolumeOptions: { NoCopy: true } }
+              : { ...bind(source, `/${target}`, writable), BindOptions: { CreateMountpoint: writable } }),
+          ...(local ? [bind(local, '/mnt/destination', true)] : []),
+        ],
       },
+    }).catch((err) => {
+      const [, path] = /bind source path does not exist: (.+)$/.exec(err.message) ?? [];
+      if (!path) throw err;
+      // Not created here: if it is on a disk that is not mounted, backups would fill the system disk.
+      const hint = path === local ? '. Create it first; if it is on another disk, check that the disk is mounted' : '';
+      throw new Error(`The folder "${path}" does not exist on the Docker host${hint}`);
     });
     const kill = () => this.docker.kill(id).catch(() => {});
     signal?.addEventListener('abort', kill, { once: true });

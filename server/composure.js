@@ -9,6 +9,7 @@ import { createApp } from './app.js';
 import { Auth } from './auth.js';
 import { openDatabase } from './db.js';
 import { Docker } from './docker.js';
+import { Hosts, removeStaleLogins } from './hosts.js';
 import { Runner } from './runner.js';
 import { Scheduler } from './scheduler.js';
 import { createSecretBox } from './secrets.js';
@@ -23,10 +24,11 @@ export async function startComposure(config) {
   if (!store.setting('instance')) store.setSetting('instance', randomUUID());
   const docker = new Docker(config.docker);
   const workers = new Workers(docker, { image: config.workerImage, instance: store.setting('instance') });
-  const runner = new Runner({ store, docker, workers, version });
+  const hosts = new Hosts({ store, docker });
+  const runner = new Runner({ store, hosts, workers, version });
   const scheduler = new Scheduler({ store, runner });
   const auth = await Auth.create({ store, adminPassword: config.adminPassword });
-  const handler = createApp({ store, docker, runner, scheduler, auth, version, publicDir: fileURLToPath(new URL('../public', import.meta.url)) });
+  const handler = createApp({ store, hosts, runner, scheduler, auth, version, publicDir: fileURLToPath(new URL('../public', import.meta.url)) });
 
   const server = createServer((req, res) => {
     handler(req, res).catch((err) => {
@@ -41,6 +43,7 @@ export async function startComposure(config) {
     server.listen(config.port, config.host, resolve);
   });
   scheduler.start();
+  await removeStaleLogins();
   const recovered = runner.recover();
 
   return {

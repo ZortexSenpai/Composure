@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { logLines, tarFile } from '../server/docker.js';
-import { affectedContainers, findProjects, startOrder } from '../server/projects.js';
+import { affectedContainers, findProjects, startOrder, volumePath } from '../server/projects.js';
 import { WORKER_LABEL } from '../server/worker.js';
 
 const container = (name, { project = 'app', state = 'running', dependsOn = '', mounts = [], labels = {} } = {}) => ({
@@ -65,6 +65,14 @@ test('finds projects, their volumes and the folders outside the project folder',
   assert.deepEqual(app.otherPaths, ['/mnt/user/photos']);
   assert.deepEqual(app.containers.map((c) => [c.name, c.state]), [['db', 'exited'], ['web', 'running']]);
   assert.equal(other.name, 'other');
+});
+
+test('knows where volumes are on their host, and which are mounted from elsewhere', () => {
+  const Mountpoint = '/var/lib/docker/volumes/x/_data';
+  assert.equal(volumePath({ Name: 'x', Driver: 'local', Options: null, Mountpoint }), Mountpoint);
+  assert.equal(volumePath({ Name: 'x', Driver: 'local', Options: { type: 'none', o: 'bind', device: '/mnt/x' }, Mountpoint }), '/mnt/x');
+  assert.throws(() => volumePath({ Name: 'x', Driver: 'local', Options: { type: 'nfs', device: ':/x' }, Mountpoint }), /mounted from :\/x/);
+  assert.throws(() => volumePath({ Name: 'x', Driver: 'rclone', Mountpoint }), /driver "rclone"/);
 });
 
 test('stops what can write to the data, and nothing else', () => {
