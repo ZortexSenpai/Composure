@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.0](https://github.com/ZortexSenpai/Composure/compare/v1.4.0...v1.5.0) (2026-12-25)
+
+### Features
+
+* let a backup have its own encryption password ([4ae662e](https://github.com/ZortexSenpai/Composure/commit/4ae662e51d5da49e27e9a3df2d3a17cad841b5c3))
+
 ## [1.4.0](https://github.com/ZortexSenpai/Composure/compare/v1.3.0...v1.4.0) (2026-12-25)
 
 ### Features
