@@ -3,24 +3,10 @@
 
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { directories, mountShare, requireInside, unmount } from './mounts.js';
 import { report } from './report.js';
-import { rsync } from './rsync.js';
+import { retry, rsync } from './rsync.js';
 import { SSH_HOST, sshAccess } from './ssh.js';
-
-/** Runs an action again if the connection was lost: containers may be stopped meanwhile, so not for long. */
-export async function retry(action) {
-  for (const seconds of [10, 30, null]) {
-    try {
-      return await action();
-    } catch (err) {
-      if (!err.retry || seconds === null) throw err;
-      report.warning(`${err.message}. Trying again in ${seconds} seconds.`);
-      await sleep(seconds * 1000);
-    }
-  }
-}
 
 /** The Docker host itself, mounted by Docker. Only for browsing. */
 class HostFolders {
@@ -109,7 +95,7 @@ class RemoteComputer {
 
   /** Copies a folder of the other computer to a local one. */
   pull(path, target, args, { onProgress, hints }) {
-    return retry(() => this.#rsync([...args, this.#remote(path), `${target}/`], { onProgress, hints })).catch((err) => {
+    return retry(() => this.#rsync(['--partial', ...args, this.#remote(path), `${target}/`], { onProgress, hints })).catch((err) => {
       throw err.missing ? new Error(`The folder "${path}" does not exist on "${this.source.name}"`) : err;
     });
   }
@@ -131,7 +117,7 @@ class RemoteComputer {
       [/(chown|lchown|mknod|mkstemp|mkdir).*(Operation not permitted|Permission denied)/, `The user "${this.source.config.user}" may not write all files and their owners on "${this.source.name}". Log in as root, or turn on sudo for this source.`],
       [/No space left on device|Disk quota exceeded/, `"${this.source.name}" has not enough free space.`],
     ];
-    return retry(() => this.#rsync([...args, `${from}/`, this.#remote(path)], { onProgress, hints }));
+    return retry(() => this.#rsync(['--partial', ...args, `${from}/`, this.#remote(path)], { onProgress, hints }));
   }
 
   async folders(path) {
