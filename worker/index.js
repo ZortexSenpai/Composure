@@ -141,7 +141,8 @@ async function backup(job, destination, source) {
         changed = packed.changed;
         parts.push({ ...part, files: list.files, size: list.size, bytes: packed.bytes, sha256: packed.sha256 });
       } else {
-        const args = [...COPY, `--files-from=${LIST_FILE}`, '--from0', '--ignore-missing-args', ...linkArgs(part)];
+        // The list begins with the folder itself, and rsync adds what is directly in it, even if it is not listed.
+        const args = [...COPY, `--files-from=${LIST_FILE}`, '--from0', '--ignore-missing-args', ...rsyncExcludes(excludes), ...linkArgs(part)];
         changed = await withAttributes((more) => destination.copyIn(folders[i], `${path}/${part.file}`, [...args, ...more], onProgress), label);
         parts.push({ ...part, files: list.files, size: list.size, bytes: list.size });
       }
