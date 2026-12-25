@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1](https://github.com/ZortexSenpai/Composure/compare/v1.1.0...v1.1.1) (2026-12-25)
+
+### Bug Fixes
+
+* finish large copies over SSH when the connection keeps breaking ([ffd0a1a](https://github.com/ZortexSenpai/Composure/commit/ffd0a1a2301edd8e0ffa4751f56b2ac7a0d13a8f))
+
 ## [1.1.0](https://github.com/ZortexSenpai/Composure/compare/v1.0.0...v1.1.0) (2026-12-25)
 
 ### Features
