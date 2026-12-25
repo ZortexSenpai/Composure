@@ -1,6 +1,7 @@
 import { progressText, runsTable } from './activity.js';
 import { go, refresh } from './app.js';
 import { viewSwitch } from './calendar.js';
+import { undelivered } from './notifications.js';
 import { restoreDialog } from './restore.js';
 import { describeSchedule } from './schedule.js';
 import { api, button, confirmDialog, fmtBytes, fmtDate, h, location, plural, relative, statusIcon, toast } from './util.js';
@@ -67,6 +68,7 @@ export const backupsPage = () => ({
     return [
       h('div', { class: 'title' }, h('h1', {}, 'Backups'), state.jobs.length > 0 && viewSwitch('list'), state.jobs.length > 0 && h('a', { class: 'btn primary', href: '#/jobs/new' }, 'New backup')),
       !docker.ok && h('div', { class: 'alert error' }, docker.error),
+      undelivered(state),
       state.jobs.length
         ? h('section', { class: 'card flush' }, h('ul', { class: 'rows' }, state.jobs.map((job) => jobRow(job, state))))
         : firstSteps(state),
@@ -90,7 +92,7 @@ export function backupsTable(backups, { sources }, empty) {
       h('tr', {},
         h('td', { class: 'nowrap' }, h('div', {}, fmtDate(backup.createdAt)), h('div', { class: 'muted small' }, relative(backup.createdAt))),
         h('td', {}, h('ul', { class: 'parts' }, backup.parts.map((part) => h('li', {}, partLabel(part), h('span', { class: 'muted' }, ` ${fmtBytes(part.size)}`))))),
-        h('td', { class: 'num nowrap' }, fmtBytes(backup.bytes)),
+        h('td', { class: 'num nowrap' }, h('div', {}, fmtBytes(backup.bytes)), backup.encrypted && h('div', { class: 'muted small' }, 'Encrypted')),
         h('td', { class: 'actions-cell' },
           button('Restore…', () => restoreDialog(backup, sources)),
           button('Delete…', () => confirmDialog({
@@ -136,7 +138,7 @@ export const jobPage = (id) => ({
         row('Volumes', job.volumeMode === 'project' ? `All volumes of ${job.project}` : job.volumes.join(', ') || 'None'),
         job.excludes.length > 0 && row('Excluded', h('span', { class: 'path' }, job.excludes.join(', '))),
         source?.type !== 'nfs' && source?.type !== 'smb' && row('Containers', { stop: 'Stopped during the backup', pause: 'Paused during the backup', keep: 'Keep running' }[job.containers]),
-        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'archive' ? 'compressed archives' : 'plain files'}`),
+        row('Destination', h('a', { href: `#/destinations/${destination.id}` }, destination.name), ` as ${job.format === 'files' ? 'plain files' : destination.config.encrypted ? 'encrypted archives' : 'compressed archives'}`),
         row('Stored in', h('span', { class: 'path' }, location(destination, job.folder))),
         row('Schedule', describeSchedule(job.schedule), job.next && h('span', { class: 'muted' }, ` – next ${fmtDate(job.next)}`)),
         row('Keep', job.keep ? `The newest ${plural(job.keep, 'backup')}` : 'All backups'))),

@@ -18,6 +18,8 @@ It runs as one small container without npm dependencies, and keeps its settings 
 - **Restore in the browser**, completely or just single volumes, in place or to another folder.
 - **One destination, many folders.** Set up a share or computer once, and browse its folders to choose where each project goes.
 - **Schedules and retention.** Daily, weekly, monthly or a cron expression, keeping the newest *n* backups.
+- **Encryption**, if you want it: with a password per destination, in the open format of [age](https://age-encryption.org).
+- **Notifications** when a backup fails, through ntfy, Discord, Telegram, email or a webhook.
 - **Calendar.** See at a glance what is scheduled when, and how past backups went.
 - **Survives the loss of the host.** Backups describe themselves: point a new installation at the destination, and it finds and restores them.
 
@@ -127,10 +129,39 @@ The bucket must exist already. The access key has to list the bucket, and to rea
 }
 ```
 
-- **Backups are not encrypted by Composure.** Your provider can read them, including passwords in `.env` files.
+- **Turn on [encryption](#encryption).** Otherwise your provider can read the backups, including passwords in `.env` files.
 - Each backup is uploaded as a whole and takes its full size in the bucket, so the space and the costs grow with the number of backups you keep. For large folders such as photo libraries, plain files on another kind of destination are usually the better choice.
 - If the connection breaks, only the parts of 8 MB that were on their way are sent again.
 - If the bucket keeps old versions of objects, deleted backups go on taking up space there. Add a lifecycle rule that removes old versions, and also one for incomplete multipart uploads: Composure deletes those itself, but cannot if it never gets to run again.
+
+### Encryption
+
+Each destination has an option to encrypt its new backups with a password. Composure encrypts the archives before they leave the Docker host, in the format of [age](https://age-encryption.org) (scrypt and ChaCha20-Poly1305).
+
+> [!WARNING]
+> Keep the password outside of this host too, for example in a password manager. Without it, nobody can restore the backups, and Composure cannot show it to you.
+
+- Encryption works only with archives, not with plain files.
+- The project folder, volumes and more folders are encrypted. `manifest.json` is not, so that Composure can find the backups again: names, paths, sizes and dates stay readable.
+- Backups that exist already stay as they are when you turn encryption on or off, or change the password. Composure remembers earlier passwords of a destination to restore them.
+- On a new host, add the destination with the password that was used. If there were several, enter one after the other; each time you save, the earlier ones are kept.
+
+## Notifications
+
+Add them under **Settings**. Each one can report failures only, failures and warnings, or every backup and restore.
+
+| | You need |
+|---|---|
+| **ntfy** | The address of a topic, at ntfy.sh or on your own server, and an access token if the topic is protected. |
+| **Discord** | The URL of a webhook for the channel. |
+| **Telegram** | The token of a bot, and the ID of the chat. |
+| **Email** | An SMTP server, with STARTTLS, TLS or, inside your own network, without encryption. |
+| **Webhook** | An address that takes a POST request with JSON: `title`, `message`, `priority` (0 to 10), `status`, `kind`, `name` and `at`. Works with Gotify as it is: `https://gotify.example.com/message?token=…` |
+| **Sign of life** | A ping or push URL of a service such as Healthchecks.io or Uptime Kuma. Composure calls it every minute, and the service alerts you when the calls stop. This is the only way to learn that Composure itself, or the whole host, is down. |
+
+If a message cannot be sent, for example because the network is down, Composure tries again for a day, also after a restart. The start page says so in the meantime. A scheduled backup that fails again for the same reason is reported at most every 12 hours. Backups that you cancel are not reported.
+
+Messages contain the names of backups and error messages, which may include paths and host names.
 
 ## What is in a backup
 
@@ -144,11 +175,15 @@ The bucket must exist already. The access key has to list the bucket, and to rea
       folders/mnt-photos.tar.gz     more folders, if you added any
 ```
 
+Encrypted archives end in `.tar.gz.age`.
+
 `manifest.json` is written last. A folder without it is an incomplete backup, which Composure ignores and later removes.
 
 Bind mounts inside the project folder are part of it. Bind mounts elsewhere on the host, such as `/mnt/user/appdata`, are not: the form points them out, and you can add them.
 
-Backups contain everything in the project folder, including `.env` files with passwords. Over NFS and SSH they are readable only by the user who wrote them; on SMB and S3, the permissions of the share or bucket apply. They are **not encrypted**.
+Backups contain everything in the project folder, including `.env` files with passwords. Over NFS and SSH they are readable only by the user who wrote them; on SMB and S3, the permissions of the share or bucket apply. They are only encrypted if you [turn that on](#encryption).
+
+If a volume of the project was in earlier backups but is missing now, the backup is made without it and ends with a warning. This happens after `docker compose down -v`, or after `docker compose down` with external volumes, which Composure can only find through the containers. The newest backup with the volume is kept for a week and at least three more backups, even if it is older than the ones to keep.
 
 ## Restoring
 
@@ -158,7 +193,7 @@ A backup goes back to where it was made. With **Restore to**, it can also go to 
 
 ![Restore](docs/restore.png)
 
-**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. It searches up to six folders deep, and skips system folders such as `#recycle` and `.snapshots`. After restoring a project, start it with `docker compose up -d` in its folder.
+**On a new host**, install Composure, add the same destination, and choose **Look for backups** on its page. It searches up to six folders deep, and skips system folders such as `#recycle` and `.snapshots`. For encrypted backups, enter their password when you add the destination. After restoring a project, start it with `docker compose up -d` in its folder.
 
 **Without Composure**, archives are ordinary tar files. In the folder of the backup, run as root:
 
@@ -170,6 +205,12 @@ docker run --rm -v nextcloud_db:/volume -v "$PWD/volumes:/backup:ro" debian \
 ```
 
 Use GNU tar, as here. The one in Alpine (BusyBox) does not understand sparse files.
+
+Encrypted archives need [age](https://github.com/FiloSottile/age#installation) first, which asks for the password. For example:
+
+```sh
+age -d project.tar.gz.age | tar -xzpf - -C /opt/stacks/nextcloud --numeric-owner
+```
 
 ## Configuration
 
@@ -186,7 +227,7 @@ Everything else is set in the web UI. Each variable can also be read from a file
 | `DATA_DIR` | `/data` | Where the database is. |
 | `WORKER_IMAGE` | Composure's own image | Image for the workers; only needed when running outside a container. |
 
-Credentials are encrypted in the database (AES-256-GCM) and never sent back to the browser. The generated key is in the same volume as the database, so protect that volume; with `SECRET_KEY`, a copy of the volume alone is useless.
+Credentials and the passwords of encrypted backups are encrypted in the database (AES-256-GCM) and never sent back to the browser. The generated key is in the same volume as the database, so protect that volume; with `SECRET_KEY`, a copy of the volume alone is useless.
 
 Good to know:
 

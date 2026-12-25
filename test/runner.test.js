@@ -20,6 +20,7 @@ let broken;
 let containers;
 let work;
 let workerJobs;
+let told; // what the notifier was told
 
 const docker = {
   containers: async () => containers,
@@ -72,7 +73,9 @@ beforeEach(async () => {
   workerJobs = [];
   containers = [container('web', 'db:service_healthy:false'), container('db')];
   work = goodBackup;
-  runner = new Runner({ store, hosts, workers, version: '1', retryDelay: 20 });
+  told = [];
+  const notifier = { ended: ({ status }) => told.push(status), stuck: (run, message) => told.push(message) };
+  runner = new Runner({ store, hosts, workers, version: '1', notifier, retryDelay: 20 });
   const destinationId = store.saveDestination(null, { name: 'NAS', type: 'nfs', config: { host: 'nas' }, secrets: { password: 'p' } });
   job = store.job(store.saveJob(null, {
     name: 'App', folder: 'app', project: 'app', path: '/opt/app', extraPaths: [], volumeMode: 'project', volumes: [],
@@ -108,6 +111,66 @@ test('does not touch containers when the destination cannot be reached', async (
   };
   assert.equal((await ended(runner.startBackup(job))).status, 'failed');
   assert.deepEqual(calls, []);
+});
+
+test('an encrypted destination gets encrypted archives, and restores with every password it had', async () => {
+  const save = (passwords) => store.saveDestination(job.destinationId, { name: 'NAS', type: 'nfs', config: { host: 'nas', encrypted: true }, secrets: {}, passwords });
+  save(['old one']);
+  await ended(runner.startBackup(job));
+  const [input] = workerJobs;
+  assert.deepEqual(input.parts.map((p) => p.file), ['project.tar.gz.age', 'volumes/app_db.tar.gz.age']);
+  assert.deepEqual([input.manifest.composure, input.manifest.encryption, input.destination.passwords], [2, { format: 'age' }, ['old one']]);
+  save(['new one', 'old one']);
+  const [backup] = store.backups({ jobId: job.id });
+  await ended(runner.startRestore(backup, { files: ['project.tar.gz.age'], path: null }));
+  assert.deepEqual([workerJobs.at(-1).encryption, workerJobs.at(-1).destination.passwords], [{ format: 'age' }, ['new one', 'old one']]);
+});
+
+test('a volume that is gone is mentioned, and its last backup kept, for a week', async () => {
+  const save = (daysAgo, volumes) => {
+    const createdAt = Date.now() - daysAgo * 86_400_000;
+    store.addBackup({ destinationId: job.destinationId, jobId: job.id, folder: 'app', dir: dirName(new Date(createdAt), job.uid), createdAt, bytes: 1,
+      manifest: { project: 'app', jobUid: job.uid, createdAt: new Date(createdAt).toISOString(), parts: volumes.map((name) => ({ kind: 'volume', name, file: `volumes/${name}.tar.gz` })) } });
+    return dirName(new Date(createdAt), job.uid);
+  };
+  const warnings = (run) => store.log(run.id).filter((l) => l.level === 'warning').map((l) => l.message);
+  save(2, ['app_db', 'app_gone']);
+  const newest = save(1, ['app_db', 'app_gone']);
+  let run = await ended(runner.startBackup(job));
+  assert.equal(run.status, 'warning');
+  assert.equal(warnings(run).length, 1);
+  assert.match(warnings(run)[0], /^The volume "app_gone" is missing from this backup: it does not exist any more\. The newest backup with it is from .*restore it from there/);
+  assert.deepEqual(workerJobs.at(-1).hold, [newest]);
+  assert.deepEqual(told, ['warning']);
+
+  // After a week and some backups without it, it was obviously removed on purpose.
+  store.db.exec(`DELETE FROM backups; UPDATE runs SET created_at = created_at - ${8 * 86_400_000}`);
+  const old = save(9, ['app_gone']);
+  assert.deepEqual([(await ended(runner.startBackup(job))).status, workerJobs.at(-1).hold], ['warning', [old]], 'only one backup since then');
+  store.db.exec('DELETE FROM backups');
+  save(9, ['app_gone']);
+  assert.equal((await ended(runner.startBackup(job))).status, 'warning');
+  run = await ended(runner.startBackup(job));
+  assert.equal(run.status, 'success', warnings(run).join());
+  assert.deepEqual(workerJobs.at(-1).hold, []);
+});
+
+test('an external volume is missing after "docker compose down", but not one that was never chosen', async () => {
+  const { volumes } = docker;
+  const [web] = containers;
+  web.Mounts = [{ Type: 'volume', Name: 'shared', Destination: '/x', RW: true }];
+  docker.volumes = async () => [...(await volumes()), { Name: 'shared', Labels: {} }];
+  try {
+    assert.equal((await ended(runner.startBackup(job))).status, 'success');
+    containers = [];
+    const run = await ended(runner.startBackup(job));
+    assert.equal(run.status, 'warning');
+    assert.match(store.log(run.id).find((l) => l.level === 'warning').message, /"shared" is missing from this backup: no container of the project "app" uses it at the moment.*start the project again/);
+    store.saveJob(job.id, { ...job, volumeMode: 'selected', volumes: ['app_db'] });
+    assert.equal((await ended(runner.startBackup(job))).status, 'success');
+  } finally {
+    docker.volumes = volumes;
+  }
 });
 
 test('a container that does not start again makes the run fail, but the others still start', async () => {

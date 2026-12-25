@@ -414,6 +414,103 @@ test('ADMIN_PASSWORD replaces a forgotten password, and a new SECRET_KEY asks fo
   rmSync(dir, { recursive: true, force: true });
 });
 
+describe('encryption of backups', () => {
+  const nfs = { type: 'nfs', name: 'Encrypted', host: 'nas', share: '/backups' };
+  const passwords = (id) => composure.store.destinationPasswords(id);
+  let id;
+
+  test('needs a good password, which is never sent back', async () => {
+    for (const [encryptionPassword, problem] of [[undefined, /Enter a password/], ['too short', /at least 12/], ['a good password ', /end with a space/], ['a good\npassword', /invalid characters/]]) {
+      const { status, body } = await call('POST', '/api/destinations', { ...nfs, encrypted: 'yes', encryptionPassword });
+      assert.equal(status, 400);
+      assert.match(body.error, problem);
+    }
+    const { body } = await call('POST', '/api/destinations', { ...nfs, encrypted: 'yes', encryptionPassword: 'the first password' });
+    id = body.id;
+    assert.equal(body.config.encrypted, true);
+    assert.ok(!JSON.stringify([body, (await call('GET', '/api/state')).body]).includes('the first'));
+    assert.deepEqual(passwords(id), ['the first password']);
+  });
+
+  test('earlier passwords are kept for earlier backups, also when it is turned off', async () => {
+    const save = async (more) => assert.equal((await call('PUT', `/api/destinations/${id}`, { ...nfs, ...more })).status, 200);
+    await save({ encrypted: 'yes', encryptionPassword: '' });
+    assert.deepEqual(passwords(id), ['the first password']);
+    await save({ encrypted: 'yes', encryptionPassword: 'the second password' });
+    assert.deepEqual(passwords(id), ['the second password', 'the first password']);
+    await save({ encrypted: 'yes', encryptionPassword: 'the first password' });
+    assert.deepEqual(passwords(id), ['the first password', 'the second password']);
+    await save({});
+    assert.equal(composure.store.destination(id).config.encrypted, undefined);
+    assert.equal(passwords(id).length, 2);
+  });
+
+  test('is refused for plain files, from both sides', async () => {
+    const files = { name: 'Plain', path: '/opt/plain', volumeMode: 'selected', containers: 'keep', format: 'files', destinationId: id, keep: 1 };
+    const { body: job } = await call('POST', '/api/jobs', files);
+    const refused = await call('PUT', `/api/destinations/${id}`, { ...nfs, encrypted: 'yes' });
+    assert.match(refused.body.error, /"Plain" is stored here as plain files, which cannot be encrypted/);
+    assert.equal((await call('PUT', `/api/jobs/${job.id}`, { ...files, format: 'archive' })).status, 200);
+    assert.equal((await call('PUT', `/api/destinations/${id}`, { ...nfs, encrypted: 'yes' })).status, 200);
+    assert.match((await call('PUT', `/api/jobs/${job.id}`, files)).body.error, /encrypts its backups, which is not possible with plain files/);
+    await call('DELETE', `/api/jobs/${job.id}`);
+  });
+});
+
+describe('notifications', () => {
+  let id;
+
+  test('secrets are never sent back, and are kept when a form leaves them empty', async () => {
+    const res = await call('POST', '/api/channels', { type: 'telegram', name: 'Bot', events: 'problems', token: '123:SECRET-x', chat: '-42' });
+    assert.equal(res.status, 200, res.body.error);
+    id = res.body.id;
+    assert.ok(!JSON.stringify([res.body, (await call('GET', '/api/state')).body]).includes('SECRET'));
+    const { body } = await call('PUT', `/api/channels/${id}`, { type: 'webhook', name: 'Bot 2', events: 'all', token: '', chat: '43' });
+    assert.deepEqual([body.type, body.name, body.events, body.config], ['telegram', 'Bot 2', 'all', { chat: '43' }], 'the type stays');
+    assert.equal(composure.store.channelSecrets(id).token, '123:SECRET-x');
+  });
+
+  test('a saved password is not sent to another server', async () => {
+    const mail = { type: 'email', name: 'Mail', events: 'all', host: 'mail.lan', port: '587', security: 'starttls', user: 'me', password: 'hush', from: 'a@b.c', to: 'x@y.z, u@v.w' };
+    const { body } = await call('POST', '/api/channels', mail);
+    assert.deepEqual(body.config.to, ['x@y.z', 'u@v.w']);
+    assert.match((await call('PUT', `/api/channels/${body.id}`, { ...mail, password: '', host: 'evil.lan' })).body.error, /Enter the password again/);
+    const ntfy = { type: 'ntfy', name: 'Push', events: 'all', url: 'https://ntfy.lan/topic', token: 'tk_1' };
+    const { body: push } = await call('POST', '/api/channels', ntfy);
+    assert.match((await call('PUT', `/api/channels/${push.id}`, { ...ntfy, token: '', url: 'https://evil.lan/topic' })).body.error, /Enter the access token again/);
+    assert.equal((await call('PUT', `/api/channels/${push.id}`, { ...ntfy, token: '', url: 'https://ntfy.lan/other' })).body.hasSecrets, true);
+    assert.equal((await call('PUT', `/api/channels/${push.id}`, { ...ntfy, token: '', removeToken: 'yes' })).body.hasSecrets, false);
+  });
+
+  test('mistakes in the forms are explained', async () => {
+    const base = { name: 'X', events: 'all' };
+    for (const [form, problem] of [
+      [{ type: 'pigeon' }, /Choose a service/],
+      [{ type: 'constructor' }, /Choose a service/],
+      [{ type: 'ntfy', url: 'ntfy.sh/topic' }, /starts with https/],
+      [{ type: 'ntfy', url: 'https://ntfy.sh/' }, /must end with the name of the topic/],
+      [{ type: 'discord', url: 'javascript:alert(1)' }, /starts with https/],
+      [{ type: 'telegram', token: 'x', chat: '1' }, /Bot token must look like/],
+      [{ type: 'telegram', token: '1:x', chat: 'me' }, /Chat ID/],
+      [{ type: 'email', host: 'm', security: 'tls', from: 'a@b.c', to: 'x@y.z\r\nBcc: all@y.z' }, /To contains invalid/],
+      [{ type: 'email', host: 'm', security: 'tls', from: 'a@b.c', to: 'nobody' }, /"nobody" is not an email address/],
+      [{ type: 'webhook', url: 'http://x', events: 'some' }, /what to be notified about/],
+      [{ type: 'telegram', name: 'Bot 2', token: '1:x', chat: '1' }, /already a notification with this name/],
+    ]) {
+      const { status, body } = await call('POST', '/api/channels', { ...base, ...form });
+      assert.ok(status === 400 || status === 409, `${status} ${JSON.stringify(form)}`);
+      assert.match(body.error, problem);
+    }
+  });
+
+  test('can be removed', async () => {
+    composure.store.addMessage(id, { title: 'x', text: 'x' });
+    assert.equal((await call('DELETE', `/api/channels/${id}`)).status, 200);
+    assert.equal(composure.store.nextMessage(id), null);
+    assert.equal((await call('POST', `/api/channels/${id}/test`)).status, 404);
+  });
+});
+
 test('settings come from the environment', () => {
   assert.deepEqual(loadConfig({ DOCKER_HOST: 'tcp://proxy:2375' }).docker, { host: 'proxy', port: 2375 });
   assert.equal(loadConfig({}).docker.socketPath, '/var/run/docker.sock');

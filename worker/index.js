@@ -4,6 +4,7 @@
 
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { findPassword, passwordCheck } from './age.js';
 import { openDestination } from './destinations.js';
 import { rsyncExcludes } from './excludes.js';
 import { checkSpace, clear, distrustRecent, listFiles, pack, requireFolder, sha256, unpack } from './files.js';
@@ -96,6 +97,8 @@ async function fetchParts(job, computer, folders, { first = null, previous = [] 
 async function backup(job, destination, source) {
   const path = backupPath(job.folder, job.dir);
   const archive = job.format === 'archive';
+  const password = job.manifest.encryption ? job.destination.passwords[0] : null;
+  if (job.manifest.encryption && !password) throw new Error('There is no password to encrypt the backup with');
   const computer = job.source?.type === 'ssh' ? source : null;
   // Plain files go straight to where they stay, so that only changes have to be transferred.
   const direct = computer && !archive ? destination.local(path) : null;
@@ -134,7 +137,7 @@ async function backup(job, destination, source) {
       if (direct) {
         parts.push({ ...part, files: list.files, size: list.size, bytes: list.size });
       } else if (archive) {
-        const packed = await pack({ root: folders[i], listFile: LIST_FILE, target: `${work}/${part.file}`, onProgress });
+        const packed = await pack({ root: folders[i], listFile: LIST_FILE, target: `${work}/${part.file}`, password, onProgress });
         changed = packed.changed;
         parts.push({ ...part, files: list.files, size: list.size, bytes: packed.bytes, sha256: packed.sha256 });
       } else {
@@ -150,8 +153,9 @@ async function backup(job, destination, source) {
 
     const bytes = parts.reduce((sum, p) => sum + p.bytes, 0);
     if (archive) await destination.upload(report.progress('upload', bytes));
-    await destination.publish(path, `${JSON.stringify({ ...job.manifest, bytes, parts }, null, 2)}\n`);
-    report.info(`Backup complete: ${formatBytes(bytes)}`);
+    const encryption = password ? { ...job.manifest.encryption, check: await passwordCheck(password) } : undefined;
+    await destination.publish(path, `${JSON.stringify({ ...job.manifest, encryption, bytes, parts }, null, 2)}\n`);
+    report.info(`Backup complete: ${formatBytes(bytes)}${password ? ', encrypted' : ''}`);
   } catch (err) {
     const cleaned = await destination.remove(job.folder, job.dir).then(() => true, () => false);
     if (cleaned) report.send({ type: 'cleaned' });
@@ -164,7 +168,7 @@ async function backup(job, destination, source) {
 async function prune(job, destination) {
   let mine = (await destination.manifests(job.folder)).filter(({ manifest }) => manifest.jobUid === job.uid);
   const older = mine.map(({ dir }) => dir).filter((dir) => dir !== job.dir).sort().reverse();
-  const expired = job.keep > 0 ? older.slice(job.keep - 1) : [];
+  const expired = (job.keep > 0 ? older.slice(job.keep - 1) : []).filter((dir) => !job.hold.includes(dir));
   const attempt = async (what, dir, action) => {
     try {
       await action();
@@ -196,6 +200,10 @@ async function prune(job, destination) {
 async function restore(job, destination, source) {
   const path = backupPath(job.folder, job.dir);
   const computer = job.source?.type === 'ssh' ? source : null;
+  const password = job.encryption ? await findPassword(job.destination.passwords, job.encryption.check) : null;
+  if (job.encryption && !password) {
+    throw new Error(`This backup is encrypted, and ${job.destination.passwords.length ? 'none of the passwords saved for' : 'there is no password saved for'} "${job.destination.name}" ${job.destination.passwords.length ? 'fits' : 'yet'}. Edit the destination and enter the password that was used at that time. Nothing was changed.`);
+  }
   const parts = [];
   for (const part of job.parts) {
     parts.push({ ...part, target: computer ? part.to : source ? await source.folder(part.to) : ROOT + part.root });
@@ -226,7 +234,7 @@ async function restore(job, destination, source) {
     part.local = `${ROOT}staging/restore/${i}`;
     await mkdir(part.local, { recursive: true, mode: 0o700 });
     const onProgress = report.progress(`preparing ${part.label}`, part.bytes);
-    if (part.archive) await unpack({ archive: part.archive, target: part.local, onProgress });
+    if (part.archive) await unpack({ archive: part.archive, target: part.local, password, onProgress });
     else await destination.copyOut(stored, part.local, [...COPY, ...ATTRIBUTES], onProgress);
   }
 
@@ -240,7 +248,7 @@ async function restore(job, destination, source) {
       await computer.push(part.local, part.target, args, report.progress(part.label, null));
     } else if (part.archive) {
       clear(part.target, part.excludes);
-      await unpack({ archive: part.archive, target: part.target, onProgress: report.progress(part.label, part.bytes) });
+      await unpack({ archive: part.archive, target: part.target, password, onProgress: report.progress(part.label, part.bytes) });
     } else {
       await destination.copyOut(`${path}/${part.file}`, part.target, args, report.progress(part.label, part.size));
     }
@@ -249,7 +257,7 @@ async function restore(job, destination, source) {
   return {};
 }
 
-/** Looks for backups everywhere at the destination. */
+/** Looks for backups everywhere at the destination. "locked" says that none of its passwords fits the newest encrypted one. */
 async function scan(job, destination) {
   const found = await destination.manifests();
   // The search does not follow symlinks, so look into the folders of known backups that it did not find.
@@ -264,7 +272,11 @@ async function scan(job, destination) {
     const key = `${b.manifest.jobUid} ${b.dir}`;
     if (!backups.has(key)) backups.set(key, b);
   }
-  return { backups: [...backups.values()] };
+  const newest = [...backups.values()].filter((b) => b.manifest.encryption).sort((a, b) => (a.manifest.createdAt < b.manifest.createdAt ? -1 : 1)).at(-1);
+  return {
+    backups: [...backups.values()],
+    locked: Boolean(newest) && !(await findPassword(job.destination.passwords, newest.manifest.encryption.check)),
+  };
 }
 
 /** Lists the folders in a folder, or in the closest one above it that exists. */

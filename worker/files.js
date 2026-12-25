@@ -6,6 +6,7 @@ import { closeSync, createReadStream, createWriteStream, lstatSync, lutimesSync,
 import { open, stat } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { decrypt, encrypt } from './age.js';
 import { excludeMatcher } from './excludes.js';
 import { finished } from './process.js';
 
@@ -95,8 +96,8 @@ function tarWarnings({ code, stderr }) {
   return harmless.length;
 }
 
-/** Packs the listed files below `root` into the .tar.gz file `target`. */
-export async function pack({ root, listFile, target, onProgress }) {
+/** Packs the listed files below `root` into the .tar.gz file `target`, which is encrypted if there is a password. */
+export async function pack({ root, listFile, target, password, onProgress }) {
   // Before starting tar: Node discards the output of a process that ends before anything reads it.
   const file = await open(target, 'w', 0o600);
   const tar = spawn(
@@ -123,13 +124,13 @@ export async function pack({ root, listFile, target, onProgress }) {
           done(null, chunk);
         },
       }), gzip.stdin),
-      pipeline(gzip.stdout, new Transform({
+      pipeline(...[gzip.stdout, password && encrypt(password), new Transform({
         transform(chunk, _, done) {
           bytes += chunk.length;
           hash.update(chunk);
           done(null, chunk);
         },
-      }), createWriteStream(null, { fd: file.fd, autoClose: false })),
+      }), createWriteStream(null, { fd: file.fd, autoClose: false })].filter(Boolean)),
     ]);
     // Network file systems report a full disk or a lost connection here at the latest.
     await file.sync();
@@ -161,7 +162,7 @@ export async function sha256(path, onProgress) {
   return hash.digest('hex');
 }
 
-export async function unpack({ archive, target, onProgress }) {
+export async function unpack({ archive, target, password, onProgress }) {
   const tar = spawn(
     'tar',
     [
@@ -172,15 +173,17 @@ export async function unpack({ archive, target, onProgress }) {
   );
   const done = finished(tar, 'tar');
   let read = 0;
-  const input = pipeline(createReadStream(archive, { highWaterMark: 1 << 20 }), new Transform({
+  const input = pipeline([createReadStream(archive, { highWaterMark: 1 << 20 }), new Transform({
     transform(chunk, _, next) {
       read += chunk.length;
       onProgress?.(read);
       next(null, chunk);
     },
-  }), tar.stdin).catch((err) => err);
+  }), password && decrypt(password), tar.stdin].filter(Boolean)).catch((err) => err);
   const { code, stderr } = await done;
   const inputError = await input;
+  // Without a code, it comes from decrypting; tar then only complains that its input ended early.
+  if (inputError && !inputError.code) throw inputError;
   if (code !== 0) throw new Error(`tar failed: ${lastLines(stderr) || `exit code ${code}`}`);
   if (inputError && inputError.code !== 'EPIPE') throw inputError;
 }

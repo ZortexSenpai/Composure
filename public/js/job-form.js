@@ -211,7 +211,7 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
 
     const format = choices('Format', 'format', job.format, [
       ['archive', 'Compressed archives', 'One .tar.gz per folder and volume. Works everywhere and keeps owners, permissions and all attributes.'],
-      ['files', 'Plain files', 'Browsable folders. Unchanged files are shared between backups, so each new one only takes the space of what changed. Not for SMB and S3.'],
+      ['files', 'Plain files', 'Browsable folders. Unchanged files are shared between backups, so each new one only takes the space of what changed. Not for SMB and S3, and not encrypted.'],
     ]);
 
     return [

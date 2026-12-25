@@ -143,11 +143,35 @@ function s3Input(input, old, savedSecrets) {
   return { config, secrets: { secretKey: secretKey || savedSecrets.secretKey } };
 }
 
+const MIN_PASSWORD = 12;
+
 /**
- * Checks the form of a destination or source. `existing` and `savedSecrets` are what is stored so far: credentials
+ * Whether new backups are encrypted, and the passwords. Earlier ones are kept, also after turning
+ * encryption off: the backups made with them can still be restored.
+ */
+function encryptionInput(input, saved) {
+  if (!input.encrypted) return { encrypted: undefined, passwords: saved };
+  const password = typeof input.encryptionPassword === 'string' ? input.encryptionPassword.normalize('NFC') : '';
+  if (!password && !saved.length) throw badRequest('Enter a password for the encryption');
+  if (!password) return { encrypted: true, passwords: saved };
+  if ([...password].length < MIN_PASSWORD) throw badRequest(`The password for the encryption must have at least ${MIN_PASSWORD} characters`);
+  if (password.length > 1000 || CONTROL.test(password)) throw badRequest('The password for the encryption is too long or contains invalid characters');
+  if (password !== password.trim()) throw badRequest('The password for the encryption must not begin or end with a space');
+  return { encrypted: true, passwords: [password, ...saved.filter((other) => other !== password)] };
+}
+
+/**
+ * Checks the form of a destination or source. `existing` and `saved` are what is stored so far: credentials
  * are never sent to the browser, so an empty password field means "keep the saved one".
  */
-export async function placeInput(role, input, existing, savedSecrets = {}) {
+export async function placeInput(role, input, existing, { secrets = {}, passwords = [] } = {}) {
+  const place = await connectionInput(role, input, existing, secrets);
+  if (role === 'source') return place;
+  const { encrypted, passwords: all } = encryptionInput(input, passwords);
+  return { ...place, config: { ...place.config, encrypted }, passwords: all };
+}
+
+async function connectionInput(role, input, existing, savedSecrets) {
   const type = choice(existing?.type ?? input.type, 'Type', TYPES[role]);
   const name = text(input.name, 'Name', { required: true, max: 60 });
   if (type === 'local') return { role, name, type, config: { path: hostPath(input.path, 'Folder') }, secrets: {} };
@@ -299,6 +323,9 @@ export function jobInput(input, { destinations, sources, jobs, existing = null }
   }
   if (job.format === 'files' && destination.type === 's3') {
     throw badRequest('S3 buckets cannot store Linux owners, permissions and links. Use the archive format, which keeps them.');
+  }
+  if (job.format === 'files' && destination.config.encrypted) {
+    throw badRequest(`"${destination.name}" encrypts its backups, which is not possible with plain files. Use the archive format, or another destination.`);
   }
   if (containsItself(job, source, destination)) {
     throw badRequest('The backups would be stored inside a folder that is backed up, and grow with every backup. Choose another destination or folder.');

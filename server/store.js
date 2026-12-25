@@ -7,6 +7,8 @@ const JSON_COLUMNS = {
   jobs: ['extra_paths', 'volumes', 'excludes'],
   runs: ['params', 'containers'],
   backups: ['manifest'],
+  channels: ['config'],
+  messages: ['content'],
 };
 
 const camel = (key) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
@@ -62,7 +64,9 @@ export class Store {
     const destination = parse('destinations', row);
     if (destination) {
       destination.hasSecrets = destination.secrets !== null;
+      destination.hasPasswords = destination.passwords !== null;
       delete destination.secrets;
+      delete destination.passwords;
     }
     return destination;
   }
@@ -93,18 +97,24 @@ export class Store {
     return row?.secrets ? this.secretBox.open(row.secrets) : {};
   }
 
-  saveDestination(id, { role = 'destination', name, type, config, secrets }) {
-    const sealed = Object.keys(secrets).length ? this.secretBox.seal(secrets) : null;
+  /** The passwords for the backups at a destination: the current one, and those that older backups may have. */
+  destinationPasswords(id) {
+    const row = this.sql('SELECT passwords FROM destinations WHERE id = ?').get(id);
+    return row?.passwords ? this.secretBox.open(row.passwords) : [];
+  }
+
+  #seal(secrets) {
+    return Object.keys(secrets).length ? this.secretBox.seal(secrets) : null;
+  }
+
+  saveDestination(id, { role = 'destination', name, type, config, secrets, passwords = [] }) {
+    const values = [name, type, JSON.stringify(config), this.#seal(secrets), this.#seal(passwords)];
     if (id) {
-      this.sql('UPDATE destinations SET name = ?, type = ?, config = ?, secrets = ?, test = NULL WHERE id = ?').run(
-        name, type, JSON.stringify(config), sealed, id,
-      );
+      this.sql('UPDATE destinations SET name = ?, type = ?, config = ?, secrets = ?, passwords = ?, test = NULL WHERE id = ?').run(...values, id);
       return id;
     }
     return Number(
-      this.sql('INSERT INTO destinations (role, name, type, config, secrets, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-        role, name, type, JSON.stringify(config), sealed, Date.now(),
-      ).lastInsertRowid,
+      this.sql('INSERT INTO destinations (name, type, config, secrets, passwords, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(...values, role, Date.now()).lastInsertRowid,
     );
   }
 
@@ -200,6 +210,17 @@ export class Store {
     return parse('runs', this.sql('SELECT * FROM runs WHERE job_id = ? AND kind = ? ORDER BY id DESC LIMIT 1').get(jobId, kind));
   }
 
+  /** How many backups of a job were completed after a time. */
+  completedSince(jobId, time) {
+    return this.sql("SELECT count(*) AS n FROM runs WHERE job_id = ? AND kind = 'backup' AND status IN ('success', 'warning') AND created_at > ?").get(jobId, time).n;
+  }
+
+  /** The last run of a job that there was a notification about, unless one has succeeded since. */
+  lastReported(jobId) {
+    const run = parse('runs', this.sql('SELECT * FROM runs WHERE job_id = ? AND reported IS NOT NULL ORDER BY id DESC LIMIT 1').get(jobId));
+    return run && !this.sql("SELECT 1 FROM runs WHERE job_id = ? AND status = 'success' AND id > ? LIMIT 1").get(jobId, run.id) ? run : null;
+  }
+
   /** Directories of failed runs that may still hold an incomplete backup. */
   leftovers(jobId, destinationId) {
     return this.sql("SELECT id, folder, dir FROM runs WHERE job_id = ? AND destination_id = ? AND leftover = 1 AND status <> 'running'").all(jobId, destinationId);
@@ -219,6 +240,60 @@ export class Store {
       `DELETE FROM runs WHERE leftover = 0 AND id IN (
          SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY job_id ORDER BY id DESC) AS n FROM runs) WHERE n > ?)`,
     ).run(keep);
+  }
+
+  // ---------- Notifications ----------
+
+  #channel(row) {
+    const channel = parse('channels', row);
+    if (channel) {
+      channel.hasSecrets = channel.secrets !== null;
+      delete channel.secrets;
+    }
+    return channel;
+  }
+
+  channels() {
+    return this.sql('SELECT * FROM channels ORDER BY name COLLATE NOCASE').all().map((row) => this.#channel(row));
+  }
+
+  channel(id) {
+    return this.#channel(this.sql('SELECT * FROM channels WHERE id = ?').get(id));
+  }
+
+  channelSecrets(id) {
+    const row = this.sql('SELECT secrets FROM channels WHERE id = ?').get(id);
+    return row?.secrets ? this.secretBox.open(row.secrets) : {};
+  }
+
+  saveChannel(id, { name, type, config, secrets, events }) {
+    const values = [name, type, JSON.stringify(config), this.#seal(secrets), events];
+    if (id) {
+      this.sql('UPDATE channels SET name = ?, type = ?, config = ?, secrets = ?, events = ?, error = NULL, attempts = 0, retry_at = 0 WHERE id = ?').run(...values, id);
+      return id;
+    }
+    return Number(this.sql('INSERT INTO channels (name, type, config, secrets, events, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(...values, Date.now()).lastInsertRowid);
+  }
+
+  /** Remembers whether the last attempt to send something worked. */
+  setChannelResult(id, { error = null, attempts = 0, retryAt = 0 } = {}) {
+    this.sql('UPDATE channels SET error = ?, attempts = ?, retry_at = ? WHERE id = ?').run(error, attempts, retryAt, id);
+  }
+
+  deleteChannel(id) {
+    this.sql('DELETE FROM channels WHERE id = ?').run(id);
+  }
+
+  addMessage(channelId, content) {
+    this.sql('INSERT INTO messages (channel_id, content, created_at) VALUES (?, ?, ?)').run(channelId, JSON.stringify(content), Date.now());
+  }
+
+  nextMessage(channelId) {
+    return parse('messages', this.sql('SELECT * FROM messages WHERE channel_id = ? ORDER BY id LIMIT 1').get(channelId));
+  }
+
+  deleteMessage(id) {
+    this.sql('DELETE FROM messages WHERE id = ?').run(id);
   }
 
   // ---------- Backups ----------
