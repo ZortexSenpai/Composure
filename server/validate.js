@@ -61,7 +61,7 @@ function sourcePath(value, label, source) {
 
 // ---------- Destinations and sources ----------
 
-const TYPES = { destination: ['local', 'nfs', 'smb', 'ssh'], source: ['nfs', 'smb', 'ssh'] };
+const TYPES = { destination: ['local', 'nfs', 'smb', 'ssh', 's3'], source: ['nfs', 'smb', 'ssh'] };
 
 const VERSIONS = {
   nfs: ['', '4.2', '4.1', '4', '3'],
@@ -111,6 +111,38 @@ export function fingerprint(hostKey) {
   return `SHA256:${createHash('sha256').update(Buffer.from(hostKey.split(' ')[1] ?? '', 'base64')).digest('base64').replace(/=+$/, '')}`;
 }
 
+/** The address of an S3 server, or empty for Amazon. */
+function s3Endpoint(value, bucket) {
+  const address = text(value, 'Endpoint');
+  if (!address) return '';
+  const url = URL.parse(/^[a-z]+:\/\//i.test(address) ? address : `https://${address}`);
+  if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw badRequest('Endpoint must be the address of the S3 server, like https://s3.example.com');
+  }
+  // Some providers show it together with the bucket.
+  const path = url.pathname.replace(/\/+$/, '');
+  return url.origin + (path.endsWith(`/${bucket}`) ? path.slice(0, -bucket.length - 1) : path);
+}
+
+function s3Input(input, old, savedSecrets) {
+  const bucket = text(input.bucket, 'Bucket', { required: true });
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]+$/.test(bucket)) throw badRequest('Bucket must be just the name of the bucket, without folders');
+  const config = {
+    endpoint: s3Endpoint(input.endpoint, bucket),
+    region: text(input.region, 'Region'),
+    bucket,
+    folder: noParent(text(input.folder, 'Folder', { max: 512 }), 'Folder').split('/').filter(Boolean).join('/'),
+    accessKey: text(input.accessKey, 'Access key', { required: true }),
+    addressing: choice(String(input.addressing ?? ''), 'Address of the bucket', ['', 'path', 'host']),
+  };
+  if (!/^[A-Za-z0-9-]*$/.test(config.region)) throw badRequest('Region must be a name like eu-central-1');
+  if (!/^[\x21-\x7e]+$/.test(config.accessKey) || /[/,]/.test(config.accessKey)) throw badRequest('Access key contains invalid characters');
+  const secretKey = text(input.secretKey, 'Secret key');
+  if (!secretKey && savedSecrets.secretKey && config.endpoint !== old.endpoint) throw badRequest('Enter the secret key again, because the endpoint has changed');
+  if (!secretKey && !savedSecrets.secretKey) throw badRequest('Secret key is missing');
+  return { config, secrets: { secretKey: secretKey || savedSecrets.secretKey } };
+}
+
 /**
  * Checks the form of a destination or source. `existing` and `savedSecrets` are what is stored so far: credentials
  * are never sent to the browser, so an empty password field means "keep the saved one".
@@ -119,6 +151,7 @@ export async function placeInput(role, input, existing, savedSecrets = {}) {
   const type = choice(existing?.type ?? input.type, 'Type', TYPES[role]);
   const name = text(input.name, 'Name', { required: true, max: 60 });
   if (type === 'local') return { role, name, type, config: { path: hostPath(input.path, 'Folder') }, secrets: {} };
+  if (type === 's3') return { role, name, type, ...s3Input(input, existing?.config ?? {}, savedSecrets) };
   const host = text(input.host, 'Host', { required: true });
   if (!/^[A-Za-z0-9_[]?[A-Za-z0-9._:\]-]*$/.test(host)) throw badRequest('Host must be a host name or an IP address');
   const config = { host: host.replace(/^\[|\]$/g, '') };
@@ -188,6 +221,7 @@ function whereabouts(place, path) {
   if (type === 'local') return ['', `${c.path}/${path}`];
   if (type === 'nfs') return [`nfs ${c.host}`, `${c.share}/${c.folder ?? ''}/${path}`];
   if (type === 'smb') return [`smb ${c.host}/${c.share}`, `/${c.folder ?? ''}/${path}`.toLowerCase()];
+  if (type === 's3') return [`s3 ${c.endpoint}/${c.bucket}`, `/${c.folder}/${path}`];
   return [`ssh ${c.host}:${c.port}`, `${c.folder ?? ''}/${path}`];
 }
 
@@ -262,6 +296,9 @@ export function jobInput(input, { destinations, sources, jobs, existing = null }
   }
   if (job.format === 'files' && destination.type === 'smb') {
     throw badRequest('SMB shares cannot store Linux owners and permissions. Use the archive format, which keeps them.');
+  }
+  if (job.format === 'files' && destination.type === 's3') {
+    throw badRequest('S3 buckets cannot store Linux owners, permissions and links. Use the archive format, which keeps them.');
   }
   if (containsItself(job, source, destination)) {
     throw badRequest('The backups would be stored inside a folder that is backed up, and grow with every backup. Choose another destination or folder.');

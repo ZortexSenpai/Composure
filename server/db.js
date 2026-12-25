@@ -12,7 +12,7 @@ const MIGRATIONS = [
   CREATE TABLE destinations (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
-    type TEXT NOT NULL,             -- local (only destinations) | nfs | smb | ssh
+    type TEXT NOT NULL,             -- local, s3 (only destinations) | nfs | smb | ssh
     config TEXT NOT NULL,           -- JSON, nothing secret
     secrets TEXT,                   -- encrypted JSON, see secrets.js
     test TEXT,                      -- JSON: result of the last connection test

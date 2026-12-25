@@ -11,7 +11,7 @@ RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /us
  && mkdir -p /data /job
 
 LABEL org.opencontainers.image.title="Composure" \
-      org.opencontainers.image.description="Backs up Docker Compose projects and volumes to NFS, SMB or another computer over SSH"
+      org.opencontainers.image.description="Backs up Docker Compose projects and volumes to NFS, SMB, S3 or another computer over SSH"
 
 ENV NODE_ENV=production \
     PORT=8080 \

@@ -98,6 +98,7 @@ export function location({ type, config: c }, folder = '') {
   if (type === 'local') return `${c.path}${path && `/${path}`}`;
   if (type === 'nfs') return `${c.host}:${c.share}${path && `/${path}`}`;
   if (type === 'smb') return `//${c.host}/${c.share}${path && `/${path}`}`;
+  if (type === 's3') return `${c.endpoint || 's3:/'}/${c.bucket}${path && `/${path}`}`;
   return `${c.user}@${c.host}${c.port === 22 ? '' : `:${c.port}`}${path && `:${path}`}`;
 }
 

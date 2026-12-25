@@ -149,6 +149,31 @@ describe('destinations', () => {
     assert.equal((await call('PUT', `/api/destinations/${body.id}`, { ...ssh, host: 'b.lan' })).body.fingerprint, null);
   });
 
+  test('an S3 bucket: the address is tidied up, and the secret key stays secret', async () => {
+    const s3 = { type: 's3', name: 'Cloud', endpoint: 's3.example.com/', bucket: 'backups', folder: '/docker//hosts/', accessKey: 'AKIA1', secretKey: 'hush/hush+' };
+    const { body, status } = await call('POST', '/api/destinations', s3);
+    assert.equal(status, 200, body.error);
+    assert.deepEqual(body.config, { endpoint: 'https://s3.example.com', region: '', bucket: 'backups', folder: 'docker/hosts', accessKey: 'AKIA1', addressing: '' });
+    assert.ok(body.hasSecrets && !JSON.stringify([body, (await call('GET', '/api/state')).body]).includes('hush/'));
+    assert.deepEqual(composure.store.destinationSecrets(body.id), { secretKey: 'hush/hush+' });
+    const save = async (more) => (await call('PUT', `/api/destinations/${body.id}`, { ...s3, secretKey: '', ...more })).body;
+    assert.equal((await save({ bucket: 'other' })).config.bucket, 'other');
+    assert.deepEqual(composure.store.destinationSecrets(body.id), { secretKey: 'hush/hush+' }, 'kept');
+    assert.match((await save({ endpoint: 'https://evil.example' })).error, /Enter the secret key again/);
+    const endpoint = async (address) => (await save({ endpoint: address, secretKey: 'x' })).config?.endpoint;
+    assert.equal(await endpoint('https://acc.r2.example.com/backups'), 'https://acc.r2.example.com', 'copied with the bucket');
+    assert.equal(await endpoint('http://[fd00::1]:9000'), 'http://[fd00::1]:9000');
+    assert.equal(await endpoint('https://x.example.co/storage/v1/s3'), 'https://x.example.co/storage/v1/s3');
+    assert.equal(await endpoint(''), '', 'Amazon');
+    for (const bad of [
+      { bucket: '' }, { bucket: 'a/b' }, { bucket: '../x' }, { accessKey: '' }, { accessKey: 'a\nb' }, { accessKey: 'a/b' }, { folder: 'a/../b' }, { region: 'x.evil.com/' },
+      { endpoint: 'ftp://x' }, { endpoint: 'https://user:pw@x' }, { endpoint: 'https://x/?a=b' }, { endpoint: 'https://' }, { addressing: 'other' },
+    ]) assert.equal((await call('PUT', `/api/destinations/${body.id}`, { ...s3, ...bad })).status, 400, JSON.stringify(bad));
+    assert.equal((await call('POST', '/api/destinations', { ...s3, name: 'Cloud 2', secretKey: '' })).status, 400);
+    assert.equal((await call('POST', '/api/sources', { ...s3, name: 'Cloud 3' })).status, 400, 'only for backups');
+    await call('DELETE', `/api/destinations/${body.id}`);
+  });
+
   test('values that could reach a command line or config file are checked', async () => {
     const ssh = { type: 'ssh', name: 'Bad', host: 'h', user: 'u', folder: '/b', auth: 'password', password: 'p' };
     const nfs = { type: 'nfs', name: 'Bad', host: 'h', share: '/x' };
@@ -231,11 +256,12 @@ describe('jobs', () => {
 
   test('are checked', async () => {
     const { body: smb } = await call('POST', '/api/destinations', { type: 'smb', name: 'SMB', host: 'nas', share: 'x' });
+    const { body: s3 } = await call('POST', '/api/destinations', { type: 's3', name: 'S3', bucket: 'backups', accessKey: 'a', secretKey: 'b' });
     const bad = [
       job({ name: '' }), job({ path: 'relative' }), job({ path: '/' }), job({ path: '/a/../..' }), job({ extraPaths: ['/'] }), job({ destinationId: 999 }),
       job({ schedule: '0 25 * * *' }), job({ schedule: '0 0 31 2 *' }), job({ keep: -1 }), job({ excludes: ['*'] }), job({ containers: 'explode' }),
       job({ project: '', volumeMode: 'project' }), job({ path: '', volumeMode: 'selected', volumes: [] }), job({ volumeMode: 'selected', volumes: ['../x'] }),
-      job({ destinationId: smb.id, format: 'files' }),
+      job({ destinationId: smb.id, format: 'files' }), job({ destinationId: s3.id, format: 'files' }),
     ];
     for (const body of bad) assert.equal((await call('POST', '/api/jobs', body)).status, 400, JSON.stringify(body));
   });

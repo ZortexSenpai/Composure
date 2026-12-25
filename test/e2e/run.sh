@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end tests with real containers, volumes and NFS, SMB and SSH servers.
+# End-to-end tests with real containers, volumes and NFS, SMB, SSH and S3 servers.
 # Needs a Linux host with Docker, Node.js, sudo and nfs-kernel-server.
 #
 #   test/e2e/run.sh            all groups, in parallel
@@ -9,14 +9,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-all=(nfs nfs-files smb ssh ssh-files ssh-root ssh-flaky ssh-flaky-files interrupted vps vps-files shares)
+all=(nfs nfs-files smb ssh ssh-files ssh-root ssh-flaky ssh-flaky-files interrupted vps vps-files shares s3 s3-flaky)
 groups=("${@:-${all[@]}}")
 root="${E2E_DIR:-/var/tmp/composure-e2e}"
 
 cleanup() { # group
   local name="composure-e2e-$1"
-  docker rm -fv "$name" "$name-servers" "$name-vps" >/dev/null 2>&1 || true
+  docker rm -fv "$name" "$name-servers" "$name-vps" "$name-s3" >/dev/null 2>&1 || true
   docker ps -aq --filter "label=com.docker.compose.project=$name-demo" | xargs -r docker rm -fv >/dev/null
+  docker ps -aq --filter "volume=$name-demo_db" | xargs -r docker rm -fv >/dev/null # workers of a test that failed
   docker network rm "$name-demo_default" >/dev/null 2>&1 || true
   docker volume rm -f "$name-demo_db" "$name-data" >/dev/null
   sudo exportfs -u "127.0.0.1:$root/$1/nfs" 2>/dev/null || true
@@ -25,8 +26,8 @@ cleanup() { # group
 
 run_group() { # group number
   local name="composure-e2e-$1" dir="$root/$1" status=0
-  local ports="$((18000 + $2)) $((18100 + $2)) $((18200 + $2))"
-  read -r _ ssh smb <<<"$ports"
+  local ports="$((18000 + $2)) $((18100 + $2)) $((18200 + $2)) $((18400 + $2))"
+  read -r _ ssh smb _ <<<"$ports"
   cleanup "$1"
   mkdir -p "$dir/nfs" "$dir/stacks/demo"
   sudo exportfs -o "rw,no_root_squash,no_subtree_check,insecure,fsid=$((4700 + $2))" "127.0.0.1:$dir/nfs"
@@ -56,6 +57,7 @@ if [ -z "${E2E_SKIP_BUILD:-}" ]; then
   docker build -q -t composure:e2e .
   docker build -q -t composure-e2e-servers -f test/e2e/servers.Dockerfile test/e2e
   docker build -q -t composure-e2e-vps -f test/e2e/vps.Dockerfile test/e2e
+  docker build -q -t composure-e2e-s3 -f test/e2e/s3.Dockerfile test/e2e
 fi
 docker image inspect alpine:3.23 >/dev/null 2>&1 || docker pull -q alpine:3.23
 

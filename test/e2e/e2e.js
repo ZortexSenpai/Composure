@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const GROUP = process.argv[2];
 const DIR = process.env.E2E_DIR;
 const NAME = process.env.E2E_NAME; // containers and volumes: <name>, <name>-servers, <name>-data, <name>-demo…
-const [PORT, SSH_PORT, SMB_PORT] = process.env.E2E_PORTS.split(' ').map(Number);
+const [PORT, SSH_PORT, SMB_PORT, S3_PORT] = process.env.E2E_PORTS.split(' ').map(Number);
 const DEMO = `${NAME}-demo`;
 const PROJECT = `${DIR}/stacks/demo`;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -184,7 +184,8 @@ async function backupAndRestore(label, destination, format, sourceId = null) {
 const add = async (body, role = 'destination') => {
   const destination = await api('POST', `/api/${role}s`, body);
   const answer = JSON.stringify(destination);
-  assert.ok(!answer.includes('PRIVATE KEY') && !(body.password && answer.includes(JSON.stringify(body.password))), 'credentials must not be sent back');
+  const secret = body.password ?? body.secretKey;
+  assert.ok(!answer.includes('PRIVATE KEY') && !(secret && answer.includes(JSON.stringify(secret))), 'credentials must not be sent back');
   return destination;
 };
 const test = async ({ id }) => {
@@ -260,14 +261,17 @@ async function chooseFolders(label, destination, sh) {
   });
 }
 
-/** Backs up to an SSH server and restores from there, while the connection is reset again and again. */
-async function overFlakyConnection(format) {
+/**
+ * Backs up to a server and restores from there, while every connection is reset after `limit` MB. SSH
+ * has only one, so it says that it was lost. With S3, sending a part twice is nothing special.
+ */
+async function overFlakyConnection(format, place = { type: 'ssh', host: '127.0.0.1', user: 'root', folder: '/srv/flaky', auth: 'password', password: 'root-pass' }, { server = SSH_PORT, limit = 55, more } = {}) {
   const port = SSH_PORT + 200;
-  const proxy = spawn('node', [`${import.meta.dirname}/flaky-proxy.js`, port, SSH_PORT, 55, 30], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const proxy = spawn('node', [`${import.meta.dirname}/flaky-proxy.js`, port, server, limit, 30], { stdio: ['ignore', 'pipe', 'inherit'] });
   let resets = 0;
   proxy.stdout.setEncoding('utf8').on('data', (text) => (resets += text.match(/^reset/gm)?.length ?? 0));
   try {
-    const destination = await add({ type: 'ssh', name: 'Flaky', host: '127.0.0.1', port, user: 'root', folder: '/srv/flaky', auth: 'password', password: 'root-pass' });
+    const destination = await add({ ...place, name: 'Flaky', ...(place.type === 's3' ? { endpoint: `http://127.0.0.1:${port}` } : { port }) });
     await until('the proxy is ready', async () => (await api('POST', `/api/destinations/${destination.id}/test`)).ok);
     // The project's file with 50 MB of holes must fit between two resets: nothing of it is kept.
     inProject('head -c 190000000 /dev/urandom > /db/huge');
@@ -282,8 +286,8 @@ async function overFlakyConnection(format) {
         return now.finishedAt && now;
       }, 150);
       const text = run.log.map((l) => l.message).join('\n');
-      assert.equal(run.status, 'warning', `${run.error}\n${text}`);
-      assert.match(text, /The connection was lost: .*Connection reset by peer\. Continuing in \d+ seconds/);
+      assert.equal(run.status, place.type === 's3' ? 'success' : 'warning', `${run.error}\n${text}`);
+      if (place.type !== 's3') assert.match(text, /The connection was lost: .*Connection reset by peer\. Continuing in \d+ seconds/);
       assert.ok(resets - before >= 3, `${resets - before} resets`);
       assert.ok([...progress].some((done) => done > 60e6 && done < 189e6), `progress: ${[...progress]}`);
     };
@@ -298,6 +302,7 @@ async function overFlakyConnection(format) {
       assert.equal(fingerprint(), before);
       allRunning();
     });
+    await more?.(id);
   } finally {
     proxy.kill();
   }
@@ -449,6 +454,105 @@ const GROUPS = {
 
   'ssh-flaky': () => overFlakyConnection('archive'),
   'ssh-flaky-files': () => overFlakyConnection('files'),
+
+  async s3() {
+    const login = { type: 's3', endpoint: `http://127.0.0.1:${S3_PORT}`, bucket: 'backups', folder: 'my docker', accessKey: 'admin', secretKey: 'pass/+= word' };
+    docker('run', '-d', '--name', `${NAME}-s3`, '-p', `127.0.0.1:${S3_PORT}:9000`, '-e', `MINIO_ROOT_USER=${login.accessKey}`, '-e', `MINIO_ROOT_PASSWORD=${login.secretKey}`,
+      '-e', 'MINIO_SITE_REGION=eu-test-1', 'composure-e2e-s3', 'minio', 'server', '/data');
+    await until('MinIO is ready', () => fetch(`${login.endpoint}/minio/health/live`).then((r) => r.ok, () => false));
+    const mc = (...args) => docker('exec', `${NAME}-s3`, 'mcli', '--quiet', ...args);
+    const objects = (folder = '') => mc('find', `m/backups/${folder}`).split('\n').filter(Boolean).map((path) => path.replace('m/backups/', ''));
+    const browse = (folder) => api('GET', `/api/destinations/${s3.id}/folders?folder=${encodeURIComponent(folder)}`);
+    const nested = "Büro & Co (it's $5; {a,b} ~ #1) 100%/a+b";
+    let s3;
+
+    await check('S3: connect, and find out the region', async () => {
+      mc('alias', 'set', 'm', 'http://127.0.0.1:9000', login.accessKey, login.secretKey);
+      s3 = await add({ ...login, name: 'S3' });
+      const problem = async () => (await api('POST', `/api/destinations/${s3.id}/test`)).error;
+      assert.match(await problem(), /The bucket "backups" does not exist/);
+      mc('mb', 'm/backups');
+      await test(s3);
+      await api('PUT', `/api/destinations/${s3.id}`, { ...login, name: 'S3', secretKey: 'wrong' });
+      assert.match(await problem(), /The secret key does not belong to the access key/);
+      await api('PUT', `/api/destinations/${s3.id}`, { ...login, name: 'S3' });
+      await test(s3);
+      assert.deepEqual(objects(), [], 'the test leaves nothing behind');
+      await assert.rejects(api('POST', '/api/jobs', job('S3 files', s3.id, { format: 'files' })), /archive format/);
+    });
+
+    await check('S3: an unreachable bucket does not stop any container', async () => {
+      const before = startedAt();
+      const { id } = await api('POST', '/api/jobs', job('Unreachable', (await add({ ...login, name: 'Gone', endpoint: 'http://127.0.0.1:9' })).id));
+      const run = await finish((await api('POST', `/api/jobs/${id}/run`)).run);
+      assert.match(run.error, /Nothing answers at 127\.0\.0\.1:9/);
+      assert.equal(startedAt(), before);
+    });
+
+    await check('S3: folders of the bucket, next to other objects', async () => {
+      docker('exec', `${NAME}-s3`, 'sh', '-euc', `echo photo > /tmp/x; for f in "$@"; do mcli --quiet cp /tmp/x "m/backups/$f"; done`, 'sh',
+        `my docker/${nested}/old/x`, 'my docker/app 10/x', 'my docker/app 9/x', 'my docker/#recycle/x', 'my docker/file', 'photos/x');
+      assert.deepEqual(await browse(''), { folder: '', folders: ['app 9', 'app 10', nested.split('/')[0]], backups: 0 });
+      assert.deepEqual(await browse(nested), { folder: nested, folders: ['old'], backups: 0 });
+      assert.equal((await browse('app 9/new/one')).folder, 'app 9', 'the closest one that exists');
+      const others = objects();
+      const { id } = await api('POST', '/api/jobs', job('S3 folder', s3.id, { folder: nested, containers: 'keep' }));
+      await succeed((await api('POST', `/api/jobs/${id}/run`)).run);
+      assert.equal((await browse(nested)).backups, 1);
+
+      const whole = await add({ ...login, name: 'Whole bucket', folder: '' });
+      assert.deepEqual(await api('POST', `/api/destinations/${whole.id}/scan`), { found: 1, added: 1, removed: 0 });
+      const [found] = await api('GET', `/api/backups?destination=${whole.id}`);
+      assert.equal(found.folder, `my docker/${nested}`);
+      const restored = await finish((await api('POST', `/api/backups/${found.id}/restore`, { files: ['project.tar.gz'], path: `${DIR}/stacks/copy` })).run);
+      assert.equal(restored.status, 'success', restored.text);
+      assert.equal(sudo('cat', `${DIR}/stacks/copy/.env`), 'PASSWORD=secret');
+      const own = (await api('GET', `/api/backups?destination=${s3.id}`)).find((b) => b.folder === nested); // the same one
+      await api('DELETE', `/api/backups/${own.id}`);
+      assert.deepEqual(objects(), others, 'only the backup is deleted');
+    });
+
+    await backupAndRestore('S3', s3, 'archive');
+    await check('S3: a missing archive is noticed before anything changes', async () => {
+      const { id } = (await api('GET', '/api/state')).jobs.find((j) => j.name === 'S3 archive');
+      const [latest] = await api('GET', `/api/backups?job=${id}`);
+      const folder = `my docker/s3-archive/${latest.dir}`;
+      assert.deepEqual(objects('my docker/s3-archive').sort(), [`${folder}/manifest.json`, `${folder}/project.tar.gz`, `${folder}/volumes/${DEMO}_db.tar.gz`]);
+      mc('rm', `m/backups/${folder}/volumes/${DEMO}_db.tar.gz`);
+      const before = fingerprint();
+      const run = await finish((await api('POST', `/api/backups/${latest.id}/restore`, { files: latest.parts.map((p) => p.file) })).run);
+      assert.match(run.error, /_db\.tar\.gz is missing from the backup\. Nothing was changed/);
+      assert.equal(fingerprint(), before);
+      allRunning();
+    });
+  },
+
+  async 's3-flaky'() {
+    const login = { type: 's3', bucket: 'backups', accessKey: `GK${'1a'.repeat(12)}`, secretKey: '2b'.repeat(32) };
+    docker('run', '-d', '--name', `${NAME}-s3`, '-p', `127.0.0.1:${S3_PORT}:9000`, 'composure-e2e-s3', 'garage', 'server');
+    const garage = (...args) => execFileSync('docker', ['exec', `${NAME}-s3`, 'garage', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const node = await until('Garage is ready', () => { try { return garage('node', 'id', '-q').split('@')[0]; } catch { return null; } });
+    garage('layout', 'assign', '-z', 'here', '-c', '10G', node);
+    garage('layout', 'apply', '--version', '1');
+    garage('bucket', 'create', login.bucket);
+    garage('key', 'import', '--yes', login.accessKey, login.secretKey);
+    garage('bucket', 'allow', '--read', '--write', login.bucket, '--key', login.accessKey);
+
+    await overFlakyConnection('archive', login, {
+      server: S3_PORT, limit: 20, more: (id) => check('cancel during the upload: containers are running, and nothing incomplete stays in the bucket', async () => {
+        inProject('head -c 400000000 /dev/urandom > /db/huge');
+        const stored = () => garage('bucket', 'info', login.bucket).split('\n').filter((line) => /^(Size|Objects|Unfinished)/.test(line)).join('\n');
+        const before = stored();
+        const { run } = await api('POST', `/api/jobs/${id}/run`);
+        await until('the upload has begun', async () => (await api('GET', `/api/runs/${run}`)).progress?.label === 'upload', 120);
+        await until('the containers are running again', () => /^true .*\ntrue /.test(startedAt()));
+        await until('there are parts in the bucket', () => /^Unfinished.* [1-9]/m.test(stored()));
+        await api('POST', `/api/runs/${run}/cancel`);
+        assert.equal((await finish(run)).status, 'cancelled');
+        await until(`the bucket is as before: ${before}`, () => stored() === before, 20);
+      }),
+    });
+  },
 
   async vps() {
     const host = docker('inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}', VPS);

@@ -175,7 +175,7 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
         : `The folder with the Compose file, as a path on ${from ? `"${from.name}"` : 'the Docker host'}.`;
       containers.querySelector('small').textContent = from
         ? 'The safe choice for databases. Most data is copied before that, so they are only stopped while the latest changes are copied.'
-        : 'The safe choice for databases. They start again as soon as the data has been read, before a slow upload over SSH.';
+        : 'The safe choice for databases. They start again as soon as the data has been read, before a slow upload over SSH or to S3.';
 
       const wanted = { project: first ? (saved ? saved.project : preset) : project.value, volumes: first ? job.volumes : [] };
       docker = NO_DOCKER;
@@ -211,7 +211,7 @@ export const jobForm = ({ id, project: preset, sourceId = null }) => ({
 
     const format = choices('Format', 'format', job.format, [
       ['archive', 'Compressed archives', 'One .tar.gz per folder and volume. Works everywhere and keeps owners, permissions and all attributes.'],
-      ['files', 'Plain files', 'Browsable folders. Unchanged files are shared between backups, so each new one only takes the space of what changed. Not for SMB.'],
+      ['files', 'Plain files', 'Browsable folders. Unchanged files are shared between backups, so each new one only takes the space of what changed. Not for SMB and S3.'],
     ]);
 
     return [
